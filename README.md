@@ -6,7 +6,7 @@
 
 One static binary. Zero dependencies. No account, no cloud, no telemetry.
 
-[![Go](https://img.shields.io/badge/go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
+[![Go](https://img.shields.io/badge/go-1.23%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![deps](https://img.shields.io/badge/dependencies-0-brightgreen)](#design)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![tests](https://img.shields.io/badge/tests-13%20passing-brightgreen)](#verification)
@@ -54,7 +54,6 @@ follow.
 
 ```bash
 # pick one
-brew install mcpscope/tap/mcpscope
 go install github.com/HLY-0601/mcpscope@latest
 curl -fsSL https://raw.githubusercontent.com/HLY-0601/mcpscope/main/install.sh | sh
 ```
