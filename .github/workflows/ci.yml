@@ -26,7 +26,11 @@ jobs:
         run: test -z "$(gofmt -l .)"
       - name: vet
         run: go vet ./...
+      # The integration tests spawn the test binary as a fake MCP server over
+      # stdin/stdout pipes; that child-process harness is Unix-only, so Windows
+      # gets compile-only coverage here.
       - name: test
+        if: runner.os != 'Windows'
         run: go test ./... -race -count=1
       - name: build
         run: |
