@@ -58,7 +58,7 @@ func PrintResult(r ProbeResult) ServerPrint {
 	tools := map[string]string{}
 	names := make([]string, 0, len(r.Tools))
 	for _, t := range r.Tools {
-		sum := sha256.Sum256([]byte(t.Name + "\x00" + t.Description))
+		sum := sha256.Sum256([]byte(t.Name + "\x00" + t.Description + "\x00" + canonicalJSON(t.InputSchema)))
 		tools[t.Name] = hex.EncodeToString(sum[:8])
 		names = append(names, t.Name)
 	}
@@ -195,4 +195,21 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// canonicalJSON normalizes raw JSON (sorted keys via map round-trip) so
+// schema drift ignores key order and whitespace.
+func canonicalJSON(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return string(raw)
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return string(raw)
+	}
+	return string(out)
 }

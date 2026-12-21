@@ -13,7 +13,7 @@ import (
 	"github.com/HLY-0601/mcpscope/internal/mcpscope"
 )
 
-const version = "1.0.0"
+const version = "1.1.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -41,6 +41,17 @@ func main() {
 		cmdDemo(args)
 	case "watch":
 		cmdWatch(args)
+	case "completions":
+		shell := "bash"
+		if len(args) > 0 {
+			shell = args[0]
+		}
+		script, err := mcpscope.CompletionScript(shell)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		fmt.Print(script)
 	case "__fake":
 		if len(args) == 0 {
 			fmt.Fprintln(os.Stderr, "internal: missing flavor")
@@ -73,6 +84,7 @@ COMMANDS
   ui          live dashboard in your browser
   report      write a self-contained HTML report from a capture
   watch       follow a capture file in the terminal
+  completions print shell completion script (bash|zsh|fish)
   demo        try everything with built-in fake servers (no setup)
 
 EXAMPLES

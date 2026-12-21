@@ -154,7 +154,7 @@ $ mcpscope doctor
   if this is expected: mcpscope baseline   ·   if not: stop and inspect
 ```
 
-Servers get fingerprints of their tool surface (name + description hash).
+Servers get fingerprints of their tool surface (name + description + input-schema hash; schema key order and whitespace are ignored).
 Any addition, removal or silent description edit is flagged. In CI:
 `mcpscope doctor --fail-on-drift` exits `3` and blocks the merge.
 
@@ -172,6 +172,7 @@ Any addition, removal or silent description edit is flagged. In CI:
 | `mcpscope ui` | live dashboard (localhost only) |
 | `mcpscope report` | self-contained HTML report from a capture |
 | `mcpscope watch` | follow a capture in the terminal |
+| `mcpscope completions` | shell completion script (bash/zsh/fish) |
 | `mcpscope demo` | everything above with built-in fake servers — zero setup |
 
 Error classification is the useful bit: `launch_failed`, `handshake_failed`,

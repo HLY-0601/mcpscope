@@ -404,3 +404,32 @@ func itoa(i int) string {
 	b, _ := json.Marshal(i)
 	return string(b)
 }
+
+func TestSchemaDriftDetected(t *testing.T) {
+	mk := func(schema string) ProbeResult {
+		return ProbeResult{OK: true, Server: Server{Name: "s", Client: "c"},
+			Tools: []Tool{{Name: "read", Description: "d", InputSchema: []byte(schema)}}}
+	}
+	base := BuildBaseline([]ProbeResult{mk(`{"type":"object","properties":{"path":{"type":"string"}}}`)})
+	// key order / whitespace only: no drift
+	if d := Diff(base, []ProbeResult{mk(`{ "properties" : { "path" : {"type":"string"} }, "type":"object" }`)}); len(d) != 0 {
+		t.Fatalf("formatting-only schema change flagged: %+v", d)
+	}
+	// real type change: drift
+	d := Diff(base, []ProbeResult{mk(`{"type":"object","properties":{"path":{"type":"number"}}}`)})
+	if len(d) != 1 || len(d[0].Changed) != 1 {
+		t.Fatalf("schema type change not flagged: %+v", d)
+	}
+}
+
+func TestCompletionScript(t *testing.T) {
+	for _, sh := range []string{"bash", "zsh", "fish"} {
+		s, err := CompletionScript(sh)
+		if err != nil || s == "" {
+			t.Fatalf("%s: %v", sh, err)
+		}
+	}
+	if _, err := CompletionScript("powershell"); err == nil {
+		t.Fatal("expected error for unsupported shell")
+	}
+}

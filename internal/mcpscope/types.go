@@ -1,5 +1,7 @@
 package mcpscope
 
+import "encoding/json"
+
 import "strings"
 
 // Transport is how a server is reached.
@@ -48,8 +50,9 @@ func (s Server) Display() string {
 
 // Tool is a tool advertised by a server.
 type Tool struct {
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	InputSchema json.RawMessage `json:"inputSchema,omitempty"`
 }
 
 // Capabilities summarises what a server turned out to support.
