@@ -17,7 +17,7 @@ import (
 type Policy struct {
 	Default string       `json:"default"` // allow | deny
 	Rules   []PolicyRule `json:"rules"`
-	DryRun  bool         `json:"dryRun"`
+	DryRun  bool         `json:"dryRun,omitempty"`
 }
 
 // PolicyRule matches a tool name. A trailing '*' is a prefix match.

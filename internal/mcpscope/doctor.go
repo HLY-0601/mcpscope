@@ -86,7 +86,7 @@ func Probe(parent context.Context, s Server, opt DoctorOptions) ProbeResult {
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "mcpscope",
-			"version": "1.0.0",
+			"version": "2.0.0",
 		},
 	}
 	raw, err := caller.Call(ctx, "initialize", initParams)

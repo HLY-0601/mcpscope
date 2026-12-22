@@ -13,7 +13,7 @@ import (
 	"github.com/HLY-0601/mcpscope/internal/mcpscope"
 )
 
-const version = "1.1.0"
+const version = "2.0.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -41,6 +41,16 @@ func main() {
 		cmdDemo(args)
 	case "watch":
 		cmdWatch(args)
+	case "guard":
+		cmdGuard(args)
+	case "audit":
+		cmdAudit(args)
+	case "policy":
+		cmdPolicy(args)
+	case "diff":
+		cmdDiff(args)
+	case "metrics":
+		cmdMetrics(args)
 	case "completions":
 		shell := "bash"
 		if len(args) > 0 {
@@ -84,6 +94,11 @@ COMMANDS
   ui          live dashboard in your browser
   report      write a self-contained HTML report from a capture
   watch       follow a capture file in the terminal
+  guard       supervisor: periodic health + drift + audit rounds, history, HTML report
+  audit       grade each server's tool-surface risk (shell/secrets/destructive…)
+  policy      check|test|init|suggest — lint and generate policy files
+  diff        diff two baselines (or baseline vs live), terminal + HTML
+  metrics     Prometheus text metrics from a capture
   completions print shell completion script (bash|zsh|fish)
   demo        try everything with built-in fake servers (no setup)
 
@@ -243,6 +258,7 @@ func cmdProxy(args []string) {
 	capture := fs.String("capture", "", "capture file")
 	keepRaw := fs.Bool("keep-raw", false, "store full payloads")
 	quiet := fs.Bool("quiet", false, "no banner")
+	httpListen := fs.String("http-listen", "", "serve streamable-HTTP proxy on this address (for http servers)")
 	dryRun := fs.Bool("dry-run", false, "record violations without blocking")
 	var deny multiFlag
 	var allow multiFlag
@@ -306,9 +322,23 @@ func cmdProxy(args []string) {
 		fmt.Fprintln(os.Stderr, "mcpscope: proxy needs --name <server> or -- <command>")
 		os.Exit(2)
 	}
-	if srv.Transport != mcpscope.TransportStdio {
-		fmt.Fprintln(os.Stderr, "mcpscope: only stdio servers can be proxied today")
-		os.Exit(2)
+	if *httpListen != "" || srv.Transport != mcpscope.TransportStdio {
+		if srv.URL == "" {
+			fmt.Fprintln(os.Stderr, "mcpscope: http proxy needs a server with a URL (--name an http server)")
+			os.Exit(2)
+		}
+		listen := *httpListen
+		if listen == "" {
+			listen = "127.0.0.1:7718"
+		}
+		fmt.Fprintf(os.Stderr, "mcpscope ▸ http proxy %s -> %s (point your client at http://%s)\n", srv.Name, srv.URL, listen)
+		if err := mcpscope.RunHTTPProxy(context.Background(), mcpscope.HTTPProxyOptions{
+			Server: srv, Policy: policy, CapturePath: *capture, KeepRaw: *keepRaw, Listen: listen,
+		}); err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope:", err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	err = mcpscope.RunProxy(context.Background(), mcpscope.ProxyOptions{
@@ -508,4 +538,291 @@ func (m *multiFlag) String() string { return strings.Join(*m, ",") }
 func (m *multiFlag) Set(v string) error {
 	*m = append(*m, v)
 	return nil
+}
+
+func probeFleet(client string, timeout time.Duration) []mcpscope.ProbeResult {
+	all, _, _ := mcpscope.Scan()
+	var servers []mcpscope.Server
+	for _, s := range all {
+		if client != "" && !strings.EqualFold(s.Client, client) {
+			continue
+		}
+		servers = append(servers, s)
+	}
+	opt := mcpscope.DefaultDoctorOptions()
+	opt.Timeout = timeout
+	return mcpscope.Doctor(context.Background(), servers, opt)
+}
+
+func cmdGuard(args []string) {
+	fs := flag.NewFlagSet("guard", flag.ExitOnError)
+	interval := fs.Duration("interval", 0, "巡检 interval (0 = one round, for cron/CI)")
+	report := fs.String("report", "", "HTML health report path, rewritten each round")
+	history := fs.String("history", "", "history NDJSON (default ~/.mcpscope/guard.ndjson)")
+	webhook := fs.String("webhook", "", "POST round JSON here on alert (opt-in)")
+	timeout := fs.Duration("timeout", 20*time.Second, "per-server timeout")
+	_ = fs.Parse(args)
+	servers, _, _ := mcpscope.Scan()
+	if len(servers) == 0 {
+		fmt.Println("  no MCP servers configured. run `mcpscope demo` first.")
+		return
+	}
+	opt := mcpscope.GuardOptions{
+		Interval: *interval, HistoryPath: *history, ReportPath: *report, WebhookURL: *webhook,
+		Doctor: mcpscope.DefaultDoctorOptions(),
+		OnRound: func(r mcpscope.GuardRound) {
+			fmt.Printf("  [%s] %d healthy · %d broken · %d tools · audit %s (%d)",
+				r.At.Format("15:04:05"), r.Summary.Healthy, r.Summary.Broken, r.Summary.Tools, r.Audit.Grade, r.Audit.Score)
+			if r.Alert {
+				fmt.Printf("  ⚠ %s", strings.Join(r.AlertWhy, "; "))
+			}
+			fmt.Println()
+		},
+	}
+	opt.Doctor.Timeout = *timeout
+	last, err := mcpscope.RunGuard(context.Background(), servers, opt)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mcpscope:", err)
+		os.Exit(1)
+	}
+	if *report != "" {
+		fmt.Printf("  report: %s\n", *report)
+	}
+	if mcpscope.AnyDrift(last.Drifts) {
+		os.Exit(3)
+	}
+	os.Exit(mcpscope.ExitCode(last.Results))
+}
+
+func cmdAudit(args []string) {
+	fs := flag.NewFlagSet("audit", flag.ExitOnError)
+	asJSON := fs.Bool("json", false, "machine-readable output")
+	client := fs.String("client", "", "only this client")
+	failOn := fs.String("fail-on", "", "exit 4 when a finding at this severity exists (low|medium|high)")
+	timeout := fs.Duration("timeout", 20*time.Second, "per-server timeout")
+	_ = fs.Parse(args)
+	results := probeFleet(*client, *timeout)
+	rep := mcpscope.AuditResults(results)
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(rep)
+	} else {
+		fmt.Printf("  mcpscope audit · fleet grade %s (%d/100)\n\n", rep.Grade, rep.Score)
+		for _, s := range rep.Servers {
+			fmt.Printf("  %s  %-28s %d finding(s), %d high\n", s.Grade, s.Key, s.Findings, s.High)
+		}
+		if len(rep.Findings) > 0 {
+			fmt.Println()
+			for _, f := range rep.Findings {
+				tool := f.Tool
+				if tool == "" {
+					tool = "(config)"
+				}
+				fmt.Printf("  %-6s %-28s %-24s %s — %s\n", strings.ToUpper(f.Severity), f.Client+"/"+f.Server, tool, f.Rule, f.Evidence)
+			}
+		}
+		fmt.Println("\n  heuristic heads-up, not a verdict: a filesystem server should write files.")
+		fmt.Println("  turn findings into rules: mcpscope policy suggest")
+	}
+	if *failOn != "" && rep.HasSeverityAtLeast(*failOn) {
+		os.Exit(4)
+	}
+}
+
+func cmdPolicy(args []string) {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: mcpscope policy check|test|init|suggest [flags]")
+		os.Exit(2)
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "check":
+		path := "mcpscope.policy.json"
+		if len(rest) > 0 {
+			path = rest[0]
+		}
+		p, err := mcpscope.LoadPolicy(path)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope:", err)
+			os.Exit(2)
+		}
+		issues := mcpscope.ValidatePolicy(p)
+		if len(issues) == 0 {
+			fmt.Printf("  %s: ok (%d rule(s), default %s)\n", path, len(p.Rules), p.Default)
+			return
+		}
+		errors := 0
+		for _, is := range issues {
+			where := "file"
+			if is.Rule > 0 {
+				where = fmt.Sprintf("rule %d", is.Rule)
+			}
+			fmt.Printf("  %-7s %s: %s\n", is.Severity, where, is.Message)
+			if is.Severity == "error" {
+				errors++
+			}
+		}
+		if errors > 0 {
+			os.Exit(2)
+		}
+	case "test":
+		fs := flag.NewFlagSet("policy test", flag.ExitOnError)
+		path := fs.String("policy", "mcpscope.policy.json", "policy file")
+		_ = fs.Parse(rest)
+		p, err := mcpscope.LoadPolicy(*path)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope:", err)
+			os.Exit(2)
+		}
+		if fs.NArg() == 0 {
+			fmt.Fprintln(os.Stderr, "usage: mcpscope policy test [--policy FILE] TOOL [TOOL…]")
+			os.Exit(2)
+		}
+		for _, tool := range fs.Args() {
+			fmt.Println("  " + mcpscope.ExplainDecision(p, tool))
+		}
+	case "init":
+		path := "mcpscope.policy.json"
+		if len(rest) > 0 {
+			path = rest[0]
+		}
+		if _, err := os.Stat(path); err == nil {
+			fmt.Fprintf(os.Stderr, "mcpscope: %s already exists, not overwriting\n", path)
+			os.Exit(2)
+		}
+		if err := os.WriteFile(path, []byte(mcpscope.PolicyTemplate()), 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope:", err)
+			os.Exit(2)
+		}
+		fmt.Printf("  wrote %s (deny-by-default starter)\n", path)
+	case "suggest":
+		fs := flag.NewFlagSet("policy suggest", flag.ExitOnError)
+		capture := fs.String("capture", "", "capture file (default ~/.mcpscope/capture.ndjson)")
+		fromBaseline := fs.Bool("from-baseline", false, "allowlist the accepted baseline instead")
+		out := fs.String("out", "", "write policy here instead of stdout")
+		_ = fs.Parse(rest)
+		var p mcpscope.Policy
+		if *fromBaseline {
+			base, err := mcpscope.LoadBaseline("")
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "mcpscope: no baseline yet — run `mcpscope baseline`")
+				os.Exit(2)
+			}
+			p = mcpscope.SuggestPolicyFromBaseline(base)
+		} else {
+			path := *capture
+			if path == "" {
+				path = mcpscope.DefaultCapturePath()
+			}
+			events, err := mcpscope.ReadEvents(path, 0)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "mcpscope: cannot read capture:", err)
+				os.Exit(2)
+			}
+			p = mcpscope.SuggestPolicy(events)
+		}
+		data, _ := json.MarshalIndent(p, "", "  ")
+		if *out != "" {
+			if err := os.WriteFile(*out, append(data, '\n'), 0o644); err != nil {
+				fmt.Fprintln(os.Stderr, "mcpscope:", err)
+				os.Exit(2)
+			}
+			fmt.Printf("  wrote %s: deny-by-default, %d tool(s) allowlisted\n", *out, len(p.Rules))
+		} else {
+			fmt.Println(string(data))
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "unknown policy subcommand %q\n", sub)
+		os.Exit(2)
+	}
+}
+
+func cmdDiff(args []string) {
+	fs := flag.NewFlagSet("diff", flag.ExitOnError)
+	live := fs.Bool("live", false, "diff baseline (first arg or default) against live servers")
+	htmlOut := fs.String("html", "", "also write a self-contained HTML diff report")
+	asJSON := fs.Bool("json", false, "machine-readable output")
+	// Allow flags after positional args (diff old.json new.json --html x).
+	var pos []string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--html" && i+1 < len(args) {
+			*htmlOut = args[i+1]
+			i++
+		} else if args[i] == "--json" {
+			*asJSON = true
+		} else if args[i] == "--live" {
+			*live = true
+		} else {
+			pos = append(pos, args[i])
+		}
+	}
+	_ = fs
+	var drifts []mcpscope.Drift
+	var oldLabel, newLabel string
+	if *live {
+		path := ""
+		if len(pos) > 0 {
+			path = pos[0]
+		}
+		base, err := mcpscope.LoadBaseline(path)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope: no baseline — run `mcpscope baseline` first")
+			os.Exit(2)
+		}
+		drifts = mcpscope.Diff(base, probeFleet("", 20*time.Second))
+		oldLabel = "baseline " + base.CreatedAt.Format(time.RFC3339)
+		newLabel = "live " + time.Now().Format(time.RFC3339)
+	} else {
+		if len(pos) != 2 {
+			fmt.Fprintln(os.Stderr, "usage: mcpscope diff OLD.json NEW.json | mcpscope diff --live [baseline.json]")
+			os.Exit(2)
+		}
+		oldB, err1 := mcpscope.LoadBaseline(pos[0])
+		newB, err2 := mcpscope.LoadBaseline(pos[1])
+		if err1 != nil || err2 != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope: cannot load baselines:", err1, err2)
+			os.Exit(2)
+		}
+		drifts = mcpscope.DiffBaselines(oldB, newB)
+		oldLabel, newLabel = pos[0], pos[1]
+	}
+	if *htmlOut != "" {
+		if _, err := mcpscope.WriteDiffHTML(*htmlOut, drifts, oldLabel, newLabel); err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope:", err)
+			os.Exit(2)
+		}
+		fmt.Printf("  html diff: %s\n", *htmlOut)
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(drifts)
+	} else {
+		fmt.Print(mcpscope.RenderDiffText(drifts, oldLabel, newLabel))
+	}
+	if mcpscope.AnyDrift(drifts) {
+		os.Exit(3)
+	}
+}
+
+func cmdMetrics(args []string) {
+	fs := flag.NewFlagSet("metrics", flag.ExitOnError)
+	capture := fs.String("capture", "", "capture file")
+	health := fs.Bool("health", false, "also probe the fleet and emit health gauges")
+	_ = fs.Parse(args)
+	path := *capture
+	if path == "" {
+		path = mcpscope.DefaultCapturePath()
+	}
+	events, err := mcpscope.ReadEvents(path, 0)
+	if err != nil && !*health {
+		fmt.Fprintln(os.Stderr, "mcpscope: cannot read capture:", err)
+		os.Exit(2)
+	}
+	fmt.Print(mcpscope.PrometheusMetrics(mcpscope.TailStats(events)))
+	if *health {
+		results := probeFleet("", 20*time.Second)
+		fmt.Print(mcpscope.HealthMetrics(mcpscope.Summarize(results), mcpscope.AuditResults(results)))
+	}
 }

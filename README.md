@@ -9,7 +9,7 @@ One static binary. Zero dependencies. No account, no cloud, no telemetry.
 [![Go](https://img.shields.io/badge/go-1.23%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![deps](https://img.shields.io/badge/dependencies-0-brightgreen)](#design)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![tests](https://img.shields.io/badge/tests-13%20passing-brightgreen)](#verification)
+[![tests](https://img.shields.io/badge/tests-23%20passing-brightgreen)](#verification)
 
 ![mcpscope demo](docs/assets/demo.gif)
 
@@ -173,11 +173,39 @@ Any addition, removal or silent description edit is flagged. In CI:
 | `mcpscope report` | self-contained HTML report from a capture |
 | `mcpscope watch` | follow a capture in the terminal |
 | `mcpscope completions` | shell completion script (bash/zsh/fish) |
+| `mcpscope guard` | supervisor: periodic health + drift + audit rounds, history, HTML report |
+| `mcpscope audit` | grade each server's tool-surface risk A–F (shell / secrets / destructive…) |
+| `mcpscope policy` | `check` / `test` / `init` / `suggest` — lint and generate policy files |
+| `mcpscope diff` | diff two baselines (or baseline vs live), terminal + self-contained HTML |
+| `mcpscope metrics` | Prometheus text metrics from a capture (`--health` adds fleet gauges) |
 | `mcpscope demo` | everything above with built-in fake servers — zero setup |
 
 Error classification is the useful bit: `launch_failed`, `handshake_failed`,
 `timeout`, `protocol_error`, `http_error` — each with a concrete hint, because
 "it doesn't work" is not a diagnosis.
+
+---
+
+## 2.0: guard, audit, policy tools, diff, metrics, HTTP proxy
+
+```bash
+mcpscope guard --interval 10m --report ~/mcpscope-health.html   # supervisor巡检
+mcpscope guard                                                  # one round (cron/CI; exit 3 on drift)
+mcpscope audit --fail-on high                                   # risk-grade the fleet
+mcpscope policy check mcpscope.policy.json                      # lint: shadowed rules, bad actions
+mcpscope policy test shell_exec read_file                       # explain allow/deny per tool
+mcpscope policy suggest --out mcpscope.policy.json              # deny-by-default from real capture traffic
+mcpscope diff baseline-old.json baseline-new.json --html diff.html
+mcpscope diff --live                                            # baseline vs live fleet
+mcpscope metrics --health > /var/lib/node_exporter/textfile/mcpscope.prom
+mcpscope proxy --name remote-http --http-listen 127.0.0.1:7718  # streamable-HTTP proxy, same policy engine
+```
+
+`guard` appends every round to `~/.mcpscope/guard.ndjson`, rewrites the HTML
+health report, and can POST the round JSON to a webhook you supply
+(`--webhook`, alert rounds only — mcpscope itself never phones home).
+`audit` is a heuristic heads-up with evidence per finding (a filesystem
+server *should* write files); `--json` for machines.
 
 ---
 
@@ -249,6 +277,12 @@ internal/mcpscope/
   render.go                 terminal rendering
   webui.go                  embedded dashboard + static report
   demo.go                   built-in fake servers and scripted traffic
+  guard.go                  supervisor rounds, history, HTML health report, webhook
+  audit.go                  tool-surface risk grading
+  policytools.go            policy lint / explain / suggest
+  diff.go                   baseline diff, terminal + HTML
+  metrics.go                Prometheus text exposition
+  httpproxy.go              streamable-HTTP intercepting proxy
 ```
 
 ---
@@ -262,7 +296,7 @@ $ go test ./... -race
 ok  github.com/HLY-0601/mcpscope/internal/mcpscope  4.2s
 ```
 
-13 tests, including:
+23 tests, including:
 
 - a real child process is spawned and handshaked (`TestProbeRealChildProcess`)
 - a server that prints non-JSON gets classified as `protocol_error`, not
@@ -279,12 +313,11 @@ The GIF at the top of this README is generated from real command output by
 
 ## Limitations (honest list)
 
-- `proxy` handles **stdio** servers. Streamable-HTTP proxying is not implemented
-  yet — `doctor` and `scan` handle both.
-- Drift compares **tool names and descriptions**, not schemas. A server that
-  changes only a JSON-schema type will not be flagged yet.
-- One-shot probes only: nothing watches a server while your agent runs, unless
-  you run it through `proxy`.
+- HTTP proxying covers request/response and streamed (SSE) replies; a mixed
+  batch with some blocked frames forwards the rest, but blocked-frame errors
+  are not merged back into a streamed reply.
+- `audit` grades by name/description heuristics — it flags capability, not
+  intent. Read the evidence before acting on a grade.
 - Windows is supported and compiled in CI, but the config paths are the part
   most likely to need a patch. Issues welcome.
 
@@ -292,11 +325,12 @@ The GIF at the top of this README is generated from real command output by
 
 ## Roadmap
 
-- [ ] HTTP/SSE proxy with the same policy engine
-- [ ] schema-level drift
-- [ ] `mcpscope guard` — a long-running supervisor that proxies the whole fleet
-- [ ] OpenTelemetry export
-- [ ] shell completions
+- [x] HTTP/SSE proxy with the same policy engine (2.0)
+- [x] schema-level drift (1.1)
+- [x] `mcpscope guard` — supervisor巡检 with history + HTML report (2.0)
+- [x] metrics export — Prometheus text format (2.0; OTLP not planned, zero-dep)
+- [x] shell completions (1.1)
+- [ ] guard as a fleet-wide proxy (today it supervises, `proxy` intercepts)
 
 ---
 
@@ -305,6 +339,12 @@ The GIF at the top of this README is generated from real command output by
 If a client config path is wrong on your machine, that is a one-line fix and a
 very welcome PR. Same for new transports, new failure classifiers, and policy
 matchers. Run `go test ./... -race` before sending.
+
+## Authors / 撰稿人
+
+- 姝青
+- 知意
+- boylesmichael519-maker
 
 ## License
 

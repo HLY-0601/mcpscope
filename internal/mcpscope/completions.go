@@ -3,7 +3,7 @@ package mcpscope
 import "fmt"
 
 // Commands is the canonical subcommand list, shared by help and completions.
-var Commands = []string{"scan", "doctor", "proxy", "baseline", "stats", "ui", "report", "watch", "demo", "completions", "version", "help"}
+var Commands = []string{"scan", "doctor", "proxy", "baseline", "stats", "ui", "report", "watch", "guard", "audit", "policy", "diff", "metrics", "demo", "completions", "version", "help"}
 
 // CompletionScript returns a shell completion script for bash, zsh or fish.
 func CompletionScript(shell string) (string, error) {
