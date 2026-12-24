@@ -33,7 +33,7 @@ release:
 		[ "$$os" = "windows" ] && ext=".exe"; \
 		echo "building $$os/$$arch"; \
 		GOOS=$$os GOARCH=$$arch CGO_ENABLED=0 go build -trimpath \
-			-ldflags "$(LDFLAGS) -X main.version=$(VERSION)" \
+			-ldflags "$(LDFLAGS)" \
 			-o dist/$(BINARY)-$$os-$$arch$$ext . || exit 1; \
 	done
 	@cd dist && for f in $(BINARY)-*; do \

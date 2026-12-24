@@ -296,9 +296,10 @@ func PrintStats(stats []ToolStat, path string) {
 		fmt.Println("  " + dim("no tool calls recorded yet"))
 		return
 	}
-	fmt.Printf("  %s %s %s %s %s\n",
+	fmt.Printf("  %s %s %s %s %s %s %s\n",
 		dim(pad("TOOL", 30)), dim(pad("CALLS", 7)),
-		dim(pad("ERR", 5)), dim(pad("BLOCK", 7)), dim("AVG"))
+		dim(pad("ERR", 5)), dim(pad("BLOCK", 7)), dim(pad("AVG", 9)),
+		dim(pad("P50", 9)), dim("P95"))
 	for _, s := range stats {
 		avg := "-"
 		if s.Calls > 0 && s.TotalMs > 0 {
@@ -313,8 +314,16 @@ func PrintStats(stats []ToolStat, path string) {
 		if s.Blocked > 0 {
 			blockCell = pad(yellow(fmt.Sprint(s.Blocked)), 7)
 		}
-		fmt.Printf("  %s %s %s %s %s\n", name,
-			pad(fmt.Sprint(s.Calls), 7), errCell, blockCell, dim(avg))
+		p50, p95 := "-", "-"
+		if s.P50Ms > 0 {
+			p50 = fmt.Sprintf("%dms", s.P50Ms)
+		}
+		if s.P95Ms > 0 {
+			p95 = fmt.Sprintf("%dms", s.P95Ms)
+		}
+		fmt.Printf("  %s %s %s %s %s %s %s\n", name,
+			pad(fmt.Sprint(s.Calls), 7), errCell, blockCell, dim(pad(avg, 9)),
+			dim(pad(p50, 9)), dim(p95))
 	}
 }
 

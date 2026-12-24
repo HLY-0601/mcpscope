@@ -5,7 +5,7 @@ import "encoding/json"
 import "strings"
 
 // Version is the mcpscope release version (single source of truth).
-const Version = "2.1.0"
+const Version = "2.2.0"
 
 // Transport is how a server is reached.
 type Transport string

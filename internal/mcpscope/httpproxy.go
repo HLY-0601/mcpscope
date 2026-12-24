@@ -118,6 +118,33 @@ func HTTPProxyHandler(opts HTTPProxyOptions, rec *Recorder) http.Handler {
 			return
 		}
 		defer resp.Body.Close()
+		if len(blocked) > 0 {
+			// Mixed batch: the blocked frames never reached upstream, so
+			// their error replies must be merged into whatever upstream
+			// sends back — JSON object, JSON array, SSE stream, or an
+			// empty 202. Buffer (bounded) instead of streaming.
+			upBody, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+			merged, contentType := mergeBlockedReplies(upBody, resp.Header.Get("Content-Type"), blocked, blockedTools)
+			for k, vs := range resp.Header {
+				if strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Content-Type") {
+					continue
+				}
+				for _, v := range vs {
+					w.Header().Add(k, v)
+				}
+			}
+			w.Header().Set("Content-Type", contentType)
+			status := resp.StatusCode
+			if status == http.StatusAccepted && len(upBody) == 0 {
+				status = http.StatusOK // now there is a body to read
+			}
+			w.WriteHeader(status)
+			_, _ = w.Write(merged)
+			rec.Record(Event{Dir: "s2c", Kind: "res", Bytes: len(merged),
+				DurationMs: time.Since(start).Milliseconds(),
+				IsError:    resp.StatusCode >= 400})
+			return
+		}
 		for k, vs := range resp.Header {
 			for _, v := range vs {
 				w.Header().Add(k, v)
@@ -189,4 +216,75 @@ func RunHTTPProxy(ctx context.Context, opts HTTPProxyOptions) error {
 		return err
 	}
 	return nil
+}
+
+// mergeBlockedReplies folds locally-generated blocked-error replies into an
+// upstream response body, preserving its shape:
+//   - SSE stream: blocked replies appended as data: events
+//   - JSON array: blocked replies appended as elements
+//   - JSON object / empty body: becomes a JSON array of both
+//   - anything else: blocked replies appended as JSON lines are NOT safe, so
+//     the upstream body is returned with blocked replies as a JSON array
+//     only when it parses; otherwise upstream wins and blocked replies are
+//     delivered as SSE events after it.
+func mergeBlockedReplies(upBody []byte, contentType string, blocked []rpcMessage, tools []string) ([]byte, string) {
+	replies := make([]any, len(blocked))
+	for i := range blocked {
+		replies[i] = blockedReply(blocked[i], tools[i])
+	}
+	trimmed := bytes.TrimSpace(upBody)
+	if strings.Contains(contentType, "text/event-stream") || bytes.HasPrefix(trimmed, []byte("data:")) || bytes.HasPrefix(trimmed, []byte("event:")) {
+		var b bytes.Buffer
+		b.Write(upBody)
+		if len(upBody) > 0 && !bytes.HasSuffix(upBody, []byte("\n")) {
+			b.WriteByte('\n')
+		}
+		for _, r := range replies {
+			data, _ := json.Marshal(r)
+			b.WriteString("data: ")
+			b.Write(data)
+			b.WriteString("\n\n")
+		}
+		return b.Bytes(), "text/event-stream"
+	}
+	if len(trimmed) == 0 {
+		data, _ := json.Marshal(replies)
+		return data, "application/json"
+	}
+	if trimmed[0] == '[' {
+		var arr []json.RawMessage
+		if json.Unmarshal(trimmed, &arr) == nil {
+			for _, r := range replies {
+				data, _ := json.Marshal(r)
+				arr = append(arr, data)
+			}
+			data, _ := json.Marshal(arr)
+			return data, "application/json"
+		}
+	}
+	if trimmed[0] == '{' && json.Valid(trimmed) {
+		arr := []json.RawMessage{append(json.RawMessage(nil), trimmed...)}
+		for _, r := range replies {
+			data, _ := json.Marshal(r)
+			arr = append(arr, data)
+		}
+		data, _ := json.Marshal(arr)
+		return data, "application/json"
+	}
+	// Unparseable upstream body: keep it verbatim, append blocked as SSE.
+	var b bytes.Buffer
+	b.Write(upBody)
+	if !bytes.HasSuffix(upBody, []byte("\n")) {
+		b.WriteByte('\n')
+	}
+	for _, r := range replies {
+		data, _ := json.Marshal(r)
+		b.WriteString("data: ")
+		b.Write(data)
+		b.WriteString("\n\n")
+	}
+	if contentType == "" {
+		contentType = "text/event-stream"
+	}
+	return b.Bytes(), contentType
 }

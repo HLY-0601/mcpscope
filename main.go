@@ -57,6 +57,10 @@ func main() {
 		cmdBackup(args)
 	case "restore":
 		cmdRestore(args)
+	case "health":
+		cmdHealth(args)
+	case "lint":
+		cmdLint(args)
 	case "completions":
 		shell := "bash"
 		if len(args) > 0 {
@@ -102,12 +106,14 @@ COMMANDS
   watch       follow a capture file in the terminal
   guard       supervisor: periodic health + drift + audit rounds, history, HTML report
   audit       grade each server's tool-surface risk (shell/secrets/destructive…)
-  policy      check|test|init|suggest — lint and generate policy files
+  policy      check|test|simulate|init|suggest — lint and generate policy files
   diff        diff two baselines (or baseline vs live), terminal + HTML
   metrics     Prometheus text metrics from a capture
   export      export a capture as CSV/JSON audit log (filterable)
   backup      back up every client MCP config (with manifest + hashes)
   restore     restore configs from a backup (verifies hashes first)
+  health      probe on an interval, print only state changes (break/recover)
+  lint        static config check: duplicates, dead commands, cleartext http…
   completions print shell completion script (bash|zsh|fish)
   demo        try everything with built-in fake servers (no setup)
 
@@ -404,6 +410,7 @@ func cmdBaseline(args []string) {
 
 func cmdStats(args []string) {
 	fs := flag.NewFlagSet("stats", flag.ExitOnError)
+	asJSON := fs.Bool("json", false, "machine-readable output")
 	path := ""
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		path = args[0]
@@ -417,6 +424,12 @@ func cmdStats(args []string) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mcpscope: cannot read capture: %v\n", err)
 		os.Exit(2)
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(mcpscope.TailStats(events))
+		return
 	}
 	mcpscope.PrintStats(mcpscope.TailStats(events), path)
 }
@@ -641,7 +654,7 @@ func cmdAudit(args []string) {
 
 func cmdPolicy(args []string) {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: mcpscope policy check|test|init|suggest [flags]")
+		fmt.Fprintln(os.Stderr, "usage: mcpscope policy check|test|simulate|init|suggest [flags]")
 		os.Exit(2)
 	}
 	sub, rest := args[0], args[1:]
@@ -690,6 +703,48 @@ func cmdPolicy(args []string) {
 		}
 		for _, tool := range fs.Args() {
 			fmt.Println("  " + mcpscope.ExplainDecision(p, tool))
+		}
+	case "simulate":
+		fs := flag.NewFlagSet("policy simulate", flag.ExitOnError)
+		path := fs.String("policy", "mcpscope.policy.json", "policy file")
+		capture := fs.String("capture", "", "replay tool calls from this capture")
+		asJSON := fs.Bool("json", false, "machine-readable output")
+		_ = fs.Parse(rest)
+		p, err := mcpscope.LoadPolicy(*path)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope:", err)
+			os.Exit(2)
+		}
+		var rep mcpscope.SimReport
+		if *capture != "" {
+			events, err := mcpscope.ReadEvents(*capture, 0)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "mcpscope: cannot read capture:", err)
+				os.Exit(2)
+			}
+			rep = mcpscope.SimulatePolicyOnCapture(p, events)
+		} else if fs.NArg() > 0 {
+			rep = mcpscope.SimulatePolicy(p, fs.Args())
+		} else {
+			fmt.Fprintln(os.Stderr, "usage: mcpscope policy simulate [--policy FILE] (--capture FILE | TOOL [TOOL…])")
+			os.Exit(2)
+		}
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(rep)
+		} else {
+			for _, d := range rep.Decisions {
+				verdict := "ALLOW"
+				if !d.Allowed {
+					verdict = "DENY "
+				}
+				fmt.Printf("  %s %-28s x%-5d rule %q\n", verdict, d.Tool, d.Count, d.Rule)
+			}
+			fmt.Printf("\n  %d call(s) allowed, %d would be blocked\n", rep.Allowed, rep.Blocked)
+		}
+		if rep.Blocked > 0 {
+			os.Exit(5)
 		}
 	case "init":
 		path := "mcpscope.policy.json"
@@ -946,5 +1001,88 @@ func cmdRestore(args []string) {
 	}
 	if !*dryRun {
 		fmt.Println("  previous contents kept next to each file as .mcpscope-bak")
+	}
+}
+
+func cmdHealth(args []string) {
+	fs := flag.NewFlagSet("health", flag.ExitOnError)
+	interval := fs.Duration("interval", 60*time.Second, "probe interval")
+	once := fs.Bool("once", false, "single round and exit")
+	rounds := fs.Int("rounds", 0, "stop after N rounds (0 = forever)")
+	asJSON := fs.Bool("json", false, "one JSON transition per line")
+	client := fs.String("client", "", "only this client")
+	timeout := fs.Duration("timeout", 20*time.Second, "per-server timeout")
+	_ = fs.Parse(args)
+	all, _, _ := mcpscope.Scan()
+	var servers []mcpscope.Server
+	for _, s := range all {
+		if *client == "" || strings.EqualFold(s.Client, *client) {
+			servers = append(servers, s)
+		}
+	}
+	if len(servers) == 0 {
+		fmt.Println("  no MCP servers configured. run `mcpscope demo` first.")
+		return
+	}
+	iv := *interval
+	if *once {
+		iv = 0
+	}
+	if !*asJSON {
+		fmt.Printf("  watching %d server(s) every %s — only state changes print (ctrl-c to stop)\n", len(servers), iv)
+	}
+	opt := mcpscope.HealthOptions{
+		Interval: iv, MaxRounds: *rounds, Doctor: mcpscope.DefaultDoctorOptions(),
+		OnTransition: func(tr mcpscope.HealthTransition) {
+			if *asJSON {
+				data, _ := json.Marshal(tr)
+				fmt.Println(string(data))
+				return
+			}
+			mark := "✓"
+			if tr.To == "broken" {
+				mark = "✗"
+			}
+			line := fmt.Sprintf("  [%s] %s %s: %s → %s", tr.At.Format("15:04:05"), mark, tr.Server, tr.From, tr.To)
+			if tr.Error != "" {
+				line += " — " + tr.Error
+			}
+			fmt.Println(line)
+		},
+	}
+	opt.Doctor.Timeout = *timeout
+	mcpscope.RunHealthWatch(context.Background(), servers, opt)
+}
+
+func cmdLint(args []string) {
+	fs := flag.NewFlagSet("lint", flag.ExitOnError)
+	asJSON := fs.Bool("json", false, "machine-readable output")
+	client := fs.String("client", "", "only this client")
+	_ = fs.Parse(args)
+	all, scanned, _ := mcpscope.Scan()
+	var servers []mcpscope.Server
+	for _, s := range all {
+		if *client == "" || strings.EqualFold(s.Client, *client) {
+			servers = append(servers, s)
+		}
+	}
+	issues := mcpscope.LintServers(servers)
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{"configsScanned": scanned, "servers": len(servers), "issues": issues})
+	} else {
+		fmt.Printf("  linted %d server(s) from %d config file(s)\n\n", len(servers), len(scanned))
+		if len(issues) == 0 {
+			fmt.Println("  clean — no config problems found")
+		}
+		for _, is := range issues {
+			fmt.Printf("  %-7s %-28s %s\n", strings.ToUpper(is.Severity), is.Server, is.Message)
+		}
+	}
+	for _, is := range issues {
+		if is.Severity == "error" {
+			os.Exit(1)
+		}
 	}
 }

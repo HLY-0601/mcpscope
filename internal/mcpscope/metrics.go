@@ -40,7 +40,17 @@ func PrometheusMetrics(stats []ToolStat) string {
 		if s.Calls > 0 {
 			avg = s.TotalMs / int64(s.Calls)
 		}
-		fmt.Fprintf(&b, "mcpscope_tool_latency_ms_avg{tool=\"%s\"} %d\n", s.Tool, avg)
+		fmt.Fprintf(&b, "mcpscope_tool_latency_ms_avg{tool=\"%s\"} %d\n", promLabel(s.Tool), avg)
+	}
+	b.WriteString("# HELP mcpscope_tool_latency_ms_p50 Median observed call latency per tool.\n")
+	b.WriteString("# TYPE mcpscope_tool_latency_ms_p50 gauge\n")
+	for _, s := range sorted {
+		fmt.Fprintf(&b, "mcpscope_tool_latency_ms_p50{tool=\"%s\"} %d\n", promLabel(s.Tool), s.P50Ms)
+	}
+	b.WriteString("# HELP mcpscope_tool_latency_ms_p95 p95 observed call latency per tool.\n")
+	b.WriteString("# TYPE mcpscope_tool_latency_ms_p95 gauge\n")
+	for _, s := range sorted {
+		fmt.Fprintf(&b, "mcpscope_tool_latency_ms_p95{tool=\"%s\"} %d\n", promLabel(s.Tool), s.P95Ms)
 	}
 	return b.String()
 }

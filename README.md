@@ -9,7 +9,7 @@ One static binary. Zero dependencies. No account, no cloud, no telemetry.
 [![Go](https://img.shields.io/badge/go-1.23%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![deps](https://img.shields.io/badge/dependencies-0-brightgreen)](#design)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![tests](https://img.shields.io/badge/tests-38%20passing-brightgreen)](#verification)
+[![tests](https://img.shields.io/badge/tests-47%20passing-brightgreen)](#verification)
 
 ![mcpscope demo](docs/assets/demo.gif)
 
@@ -179,12 +179,14 @@ Any addition, removal or silent description edit is flagged. In CI:
 | `mcpscope completions` | shell completion script (bash/zsh/fish) |
 | `mcpscope guard` | supervisor: periodic health + drift + audit rounds, history, HTML report |
 | `mcpscope audit` | grade each server's tool-surface risk A–F (shell / secrets / destructive…) |
-| `mcpscope policy` | `check` / `test` / `init` / `suggest` — lint and generate policy files |
+| `mcpscope policy` | `check` / `test` / `simulate` / `init` / `suggest` — lint and generate policy files |
 | `mcpscope diff` | diff two baselines (or baseline vs live), terminal + self-contained HTML |
 | `mcpscope metrics` | Prometheus text metrics from a capture (`--health` adds fleet gauges) |
 | `mcpscope export` | capture as CSV/JSON audit log, filter by tool/blocked/errors/date |
 | `mcpscope backup` | back up every client MCP config with manifest + SHA-256 |
 | `mcpscope restore` | restore a backup (hash-verified, keeps `.mcpscope-bak`) |
+| `mcpscope health` | probe on an interval, print only break/recover transitions |
+| `mcpscope lint` | static config check: duplicates, dead commands, cleartext http |
 | `mcpscope demo` | everything above with built-in fake servers — zero setup |
 
 Error classification is the useful bit: `launch_failed`, `handshake_failed`,
@@ -235,6 +237,23 @@ JSON-RPC **batch** can no longer slip past the proxy; `tools/list` pagination
 drift detection works against real servers; oversized frames are rejected
 instead of allocating gigabytes; policy files with invalid defaults/actions
 are refused at load; capture/baseline/backup files are written `0600`.
+
+## 2.2: health watch, lint, policy simulate, percentiles
+
+```bash
+mcpscope health --interval 30s          # prints only when a server breaks or recovers
+mcpscope health --once --json           # one round, JSON transitions
+mcpscope lint                           # duplicates, dead commands/cwd, cleartext http + auth
+mcpscope policy simulate --capture ~/.mcpscope/capture.ndjson   # replay yesterday through a candidate policy
+mcpscope policy simulate shell_exec read_file                   # exit 5 if anything would be blocked
+mcpscope stats --json                   # per-tool calls/errors/blocks + avg/p50/p95 latency
+```
+
+Also finished from 2.1's leftovers: mixed JSON-RPC batches through the HTTP
+proxy now merge blocked-error replies into JSON, SSE and empty-202 upstream
+responses (the agent always hears about the block), and the Codex TOML
+parser is a real one — multiline strings, dotted keys, inline tables,
+quoted server names and nested arrays all parse.
 
 ## Policy file
 
@@ -325,7 +344,7 @@ $ go test ./... -race
 ok  github.com/HLY-0601/mcpscope/internal/mcpscope  4.2s
 ```
 
-38 tests, including:
+47 tests, including:
 
 - a real child process is spawned and handshaked (`TestProbeRealChildProcess`)
 - a server that prints non-JSON gets classified as `protocol_error`, not

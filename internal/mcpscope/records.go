@@ -36,6 +36,7 @@ type Recorder struct {
 	path    string
 	count   int
 	stats   map[string]*ToolStat
+	durs    map[string][]int64
 	start   time.Time
 	keepRaw bool
 	closed  bool
@@ -50,6 +51,8 @@ type ToolStat struct {
 	Blocked  int    `json:"blocked"`
 	TotalMs  int64  `json:"totalMs"`
 	MaxMs    int64  `json:"maxMs"`
+	P50Ms    int64  `json:"p50Ms,omitempty"`
+	P95Ms    int64  `json:"p95Ms,omitempty"`
 	LastSeen int64  `json:"lastSeen"`
 }
 
@@ -72,6 +75,7 @@ func NewRecorder(path string, keepRaw bool) (*Recorder, error) {
 		w:       bufio.NewWriterSize(f, 64<<10),
 		path:    path,
 		stats:   map[string]*ToolStat{},
+		durs:    map[string][]int64{},
 		start:   time.Now(),
 		keepRaw: keepRaw,
 	}, nil
@@ -142,6 +146,9 @@ func (r *Recorder) Observe(ev Event) {
 			if ev.DurationMs > st.MaxMs {
 				st.MaxMs = ev.DurationMs
 			}
+			if len(r.durs[key]) < 10000 {
+				r.durs[key] = append(r.durs[key], ev.DurationMs)
+			}
 		}
 	}
 	st.LastSeen = ev.TS
@@ -153,7 +160,10 @@ func (r *Recorder) Stats() []ToolStat {
 	defer r.mu.Unlock()
 	out := make([]ToolStat, 0, len(r.stats))
 	for _, s := range r.stats {
-		out = append(out, *s)
+		cp := *s
+		cp.P50Ms = Percentile(r.durs[s.Tool], 50)
+		cp.P95Ms = Percentile(r.durs[s.Tool], 95)
+		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Calls != out[j].Calls {
@@ -223,6 +233,7 @@ func ReadEvents(path string, limit int) ([]Event, error) {
 // TailStats recomputes per-tool statistics from a capture file.
 func TailStats(events []Event) []ToolStat {
 	stats := map[string]*ToolStat{}
+	durs := map[string][]int64{}
 	for _, ev := range events {
 		if ev.Tool == "" {
 			continue
@@ -246,12 +257,18 @@ func TailStats(events []Event) []ToolStat {
 			if ev.DurationMs > st.MaxMs {
 				st.MaxMs = ev.DurationMs
 			}
+			if ev.DurationMs > 0 {
+				durs[ev.Tool] = append(durs[ev.Tool], ev.DurationMs)
+			}
 		}
 		st.LastSeen = ev.TS
 	}
 	out := make([]ToolStat, 0, len(stats))
 	for _, s := range stats {
-		out = append(out, *s)
+		cp := *s
+		cp.P50Ms = Percentile(durs[s.Tool], 50)
+		cp.P95Ms = Percentile(durs[s.Tool], 95)
+		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Calls > out[j].Calls })
 	return out

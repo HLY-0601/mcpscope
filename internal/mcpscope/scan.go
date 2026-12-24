@@ -336,6 +336,8 @@ func normalizeServer(t configTarget, path, name string, entry map[string]any) (S
 					s.Args = append(s.Args, str)
 				} else if num, ok := a.(float64); ok {
 					s.Args = append(s.Args, trimFloat(num))
+				} else if num, ok := a.(int64); ok {
+					s.Args = append(s.Args, strconv.FormatInt(num, 10))
 				}
 			}
 			break
@@ -404,6 +406,8 @@ func toString(v any) string {
 		return t
 	case float64:
 		return trimFloat(t)
+	case int64:
+		return strconv.FormatInt(t, 10)
 	case bool:
 		if t {
 			return "true"
@@ -491,87 +495,37 @@ func stripJSONC(data []byte) []byte {
 }
 
 // parseCodexTOML reads Codex's ~/.codex/config.toml [mcp_servers.<name>]
-// tables. Deliberately a small subset parser: string keys, string arrays and
-// [mcp_servers.<name>.env] / .http_headers sub-tables — all Codex emits.
+// tables with the full TOML parser in toml.go: dotted keys, inline tables,
+// multiline strings/arrays and quoted server names all work.
 func parseCodexTOML(t configTarget, path string, data []byte) ([]Server, error) {
-	servers := map[string]*Server{}
-	var order []string
-	get := func(name string) *Server {
-		if s, ok := servers[name]; ok {
-			return s
-		}
-		s := &Server{Name: name, Client: t.Client, ConfigPath: path,
-			Env: map[string]string{}, Headers: map[string]string{}}
-		servers[name] = s
-		order = append(order, name)
-		return s
+	root, err := parseTOML(data)
+	if err != nil {
+		return nil, err
 	}
-	section := ""
-	for _, raw := range strings.Split(string(data), "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			section = strings.TrimSpace(line[1 : len(line)-1])
-			continue
-		}
-		parts := strings.Split(section, ".")
-		if len(parts) < 2 || parts[0] != "mcp_servers" {
-			continue
-		}
-		s := get(strings.Trim(parts[1], "\"'"))
-		eq := strings.Index(line, "=")
-		if eq < 0 {
-			continue
-		}
-		key := strings.TrimSpace(line[:eq])
-		val := strings.TrimSpace(line[eq+1:])
-		unquote := func(v string) string {
-			if u, err := strconv.Unquote(v); err == nil {
-				return u
-			}
-			return strings.Trim(v, "\"'")
-		}
-		if len(parts) >= 3 && (parts[2] == "env" || parts[2] == "http_headers") {
-			if parts[2] == "env" {
-				s.Env[key] = unquote(val)
-			} else {
-				s.Headers[key] = unquote(val)
-			}
-			continue
-		}
-		switch key {
-		case "command":
-			s.Command = unquote(val)
-		case "url":
-			s.URL = unquote(val)
-		case "cwd":
-			s.Cwd = unquote(val)
-		case "enabled":
-			if val == "false" {
-				s.Disabled = true
-			}
-		case "args":
-			for _, item := range strings.Split(strings.Trim(val, "[]"), ",") {
-				item = strings.TrimSpace(item)
-				if item != "" {
-					s.Args = append(s.Args, unquote(item))
-				}
-			}
-		}
+	raw, ok := root["mcp_servers"].(map[string]any)
+	if !ok {
+		return nil, nil
 	}
+	names := make([]string, 0, len(raw))
+	for name := range raw {
+		names = append(names, name)
+	}
+	sort.Strings(names)
 	var out []Server
-	for _, name := range order {
-		s := servers[name]
-		switch {
-		case s.Command != "":
-			s.Transport = TransportStdio
-		case s.URL != "":
-			s.Transport = TransportHTTP
+	for _, name := range names {
+		entry, ok := raw[name].(map[string]any)
+		if !ok {
+			continue
 		}
-		expandServerEnv(s)
-		out = append(out, *s)
+		// Codex calls them http_headers; normalizeServer wants headers.
+		if hh, ok := entry["http_headers"]; ok {
+			if _, exists := entry["headers"]; !exists {
+				entry["headers"] = hh
+			}
+		}
+		if s, ok := normalizeServer(t, path, name, entry); ok {
+			out = append(out, s)
+		}
 	}
 	return out, nil
 }
