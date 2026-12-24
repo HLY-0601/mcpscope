@@ -111,6 +111,9 @@ func StartStdio(ctx context.Context, s Server) (*stdioConn, error) {
 	}
 	cmd := exec.Command(s.Command, s.Args...)
 	cmd.Env = append(os.Environ(), mapToEnvList(s.Env)...)
+	if s.Cwd != "" {
+		cmd.Dir = s.Cwd
+	}
 	cmd.Stderr = nil
 
 	stdin, err := cmd.StdinPipe()
@@ -201,13 +204,17 @@ func (c *stdioConn) readLoop() {
 	}
 }
 
+// maxFrameBytes caps one JSON-RPC frame (16 MiB is far beyond any real
+// tools/list; it exists so a broken server cannot OOM the prober).
+const maxFrameBytes = 16 << 20
+
 // readFrame understands both newline-delimited JSON and LSP-style framing.
 func readFrame(r *bufio.Reader) ([]byte, int, error) {
 	skipped := 0
 	for {
-		line, err := r.ReadString('\n')
+		line, err := readLineBounded(r, maxFrameBytes)
 		if err != nil {
-			if len(line) > 0 {
+			if len(line) > 0 && err == io.EOF {
 				return []byte(line), skipped, nil
 			}
 			return nil, skipped, err
@@ -220,6 +227,10 @@ func readFrame(r *bufio.Reader) ([]byte, int, error) {
 			n, convErr := strconv.Atoi(strings.TrimSpace(trimmed[len("content-length:"):]))
 			if convErr != nil || n <= 0 {
 				continue
+			}
+			if n > maxFrameBytes {
+				// A hostile/buggy server must not make us allocate gigabytes.
+				return nil, skipped, fmt.Errorf("frame too large: content-length %d > %d", n, maxFrameBytes)
 			}
 			// drain remaining headers up to the blank line
 			for {
@@ -334,6 +345,7 @@ func (c *stdioConn) Close() error {
 		case <-c.done:
 		case <-time.After(300 * time.Millisecond):
 			_ = c.cmd.Process.Kill()
+			<-c.done // reap it; returning early leaves a zombie
 		}
 	}
 	return nil
@@ -377,6 +389,7 @@ type httpConn struct {
 	url       string
 	headers   map[string]string
 	client    *http.Client
+	sessMu    sync.Mutex
 	sessionID string
 	idMu      sync.Mutex
 	nextID    int64
@@ -408,16 +421,20 @@ func (c *httpConn) do(ctx context.Context, payload any) ([]rpcMessage, error) {
 	for k, v := range c.headers {
 		req.Header.Set(k, v)
 	}
+	c.sessMu.Lock()
 	if c.sessionID != "" {
 		req.Header.Set("Mcp-Session-Id", c.sessionID)
 	}
+	c.sessMu.Unlock()
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
+		c.sessMu.Lock()
 		c.sessionID = sid
+		c.sessMu.Unlock()
 	}
 	if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNoContent {
 		return nil, nil
@@ -482,9 +499,10 @@ func (c *httpConn) Call(ctx context.Context, method string, params any) (json.Ra
 	if err != nil {
 		return nil, err
 	}
+	want := strconv.FormatInt(id, 10)
 	for _, m := range msgs {
-		if m.ID == nil {
-			continue
+		if len(m.ID) == 0 || idKey(m.ID) != want {
+			continue // notification or a different request's response
 		}
 		if m.Error != nil {
 			return nil, m.Error
@@ -514,5 +532,21 @@ func Connect(ctx context.Context, s Server) (Caller, error) {
 		return StartHTTP(ctx, s)
 	default:
 		return nil, fmt.Errorf("unsupported transport %q", s.Transport)
+	}
+}
+
+// readLineBounded is ReadString('\n') with a hard cap.
+func readLineBounded(r *bufio.Reader, max int) (string, error) {
+	var buf []byte
+	for {
+		chunk, err := r.ReadSlice('\n')
+		buf = append(buf, chunk...)
+		if len(buf) > max {
+			return "", fmt.Errorf("frame too large: line exceeds %d bytes", max)
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return string(buf), err
 	}
 }

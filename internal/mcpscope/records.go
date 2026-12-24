@@ -38,6 +38,7 @@ type Recorder struct {
 	stats   map[string]*ToolStat
 	start   time.Time
 	keepRaw bool
+	closed  bool
 }
 
 // ToolStat is per-tool usage accounting.
@@ -58,11 +59,11 @@ func NewRecorder(path string, keepRaw bool) (*Recorder, error) {
 		path = DefaultCapturePath()
 	}
 	if dir := filepath.Dir(path); dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, err
 		}
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -102,6 +103,9 @@ func (r *Recorder) Record(ev Event) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
 	_, _ = r.w.Write(append(data, '\n'))
 	r.count++
 	if err := r.w.Flush(); err != nil {
@@ -171,6 +175,10 @@ func (r *Recorder) Count() int {
 func (r *Recorder) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return nil
+	}
+	r.closed = true
 	if r.w != nil {
 		_ = r.w.Flush()
 	}
@@ -200,6 +208,11 @@ func ReadEvents(path string, limit int) ([]Event, error) {
 			continue
 		}
 		out = append(out, ev)
+		// Keep memory bounded on huge captures: only the tail is ever used
+		// when a limit is set, so compact periodically instead of loading all.
+		if limit > 0 && len(out) > 2*limit {
+			out = append([]Event(nil), out[len(out)-limit:]...)
+		}
 	}
 	if limit > 0 && len(out) > limit {
 		out = out[len(out)-limit:]

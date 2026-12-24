@@ -4,6 +4,9 @@ import "encoding/json"
 
 import "strings"
 
+// Version is the mcpscope release version (single source of truth).
+const Version = "2.1.0"
+
 // Transport is how a server is reached.
 type Transport string
 
@@ -25,6 +28,28 @@ type Server struct {
 	URL        string            `json:"url,omitempty"`
 	Headers    map[string]string `json:"headers,omitempty"`
 	Disabled   bool              `json:"disabled,omitempty"`
+	Cwd        string            `json:"cwd,omitempty"`
+}
+
+// MarshalJSON redacts env/header values: scan/doctor --json output is meant
+// to be pasted into issues and CI logs, and configs routinely hold API keys
+// in env and Authorization headers. Keys stay visible, values do not.
+func (s Server) MarshalJSON() ([]byte, error) {
+	type Alias Server
+	redact := func(m map[string]string) map[string]string {
+		if len(m) == 0 {
+			return m
+		}
+		out := make(map[string]string, len(m))
+		for k := range m {
+			out[k] = "***"
+		}
+		return out
+	}
+	clone := s
+	clone.Env = redact(s.Env)
+	clone.Headers = redact(s.Headers)
+	return json.Marshal((*Alias)(&clone))
 }
 
 // Key is a stable identity for a server within one client config.

@@ -43,7 +43,12 @@ func Doctor(ctx context.Context, servers []Server, opt DoctorOptions) []ProbeRes
 		wg.Add(1)
 		go func(i int, s Server) {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				results[i] = ProbeResult{Server: s, ErrorKind: ErrTimeout, Error: ctx.Err().Error()}
+				return
+			}
 			defer func() { <-sem }()
 			results[i] = Probe(ctx, s, opt)
 		}(i, s)
@@ -86,7 +91,7 @@ func Probe(parent context.Context, s Server, opt DoctorOptions) ProbeResult {
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "mcpscope",
-			"version": "2.0.0",
+			"version": Version,
 		},
 	}
 	raw, err := caller.Call(ctx, "initialize", initParams)
@@ -133,7 +138,17 @@ func Probe(parent context.Context, s Server, opt DoctorOptions) ProbeResult {
 	}
 
 	if opt.IncludeTools {
-		if tools, err := listTools(ctx, caller); err == nil {
+		tools, err := listTools(ctx, caller)
+		if err != nil && res.Capabilities.Tools {
+			// Handshake passed but the advertised tool surface is broken:
+			// that is not a healthy server.
+			res.TotalMs = time.Since(start).Milliseconds()
+			res.ErrorKind = classifyErr(err, s)
+			res.Error = "tools/list: " + err.Error()
+			res.Stderr = stderrOf(caller)
+			return res
+		}
+		if err == nil {
 			res.Tools = tools
 			res.ToolCount = len(tools)
 		}
@@ -159,40 +174,68 @@ func stderrOf(c Caller) string {
 }
 
 func listTools(ctx context.Context, c Caller) ([]Tool, error) {
-	raw, err := c.Call(ctx, "tools/list", map[string]any{})
-	if err != nil {
-		return nil, err
-	}
-	var out struct {
-		Tools []struct {
-			Name        string `json:"name"`
-			Description string `json:"description"`
-		} `json:"tools"`
-	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, err
-	}
-	tools := make([]Tool, 0, len(out.Tools))
-	for _, t := range out.Tools {
-		tools = append(tools, Tool{Name: t.Name, Description: strings.TrimSpace(t.Description)})
+	var tools []Tool
+	cursor := ""
+	for page := 0; page < 100; page++ { // hard cap: a looping cursor must not hang doctor
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		raw, err := c.Call(ctx, "tools/list", params)
+		if err != nil {
+			return nil, err
+		}
+		var out struct {
+			Tools []struct {
+				Name        string          `json:"name"`
+				Description string          `json:"description"`
+				InputSchema json.RawMessage `json:"inputSchema"`
+			} `json:"tools"`
+			NextCursor string `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return nil, err
+		}
+		for _, t := range out.Tools {
+			tools = append(tools, Tool{Name: t.Name, Description: strings.TrimSpace(t.Description), InputSchema: t.InputSchema})
+		}
+		if out.NextCursor == "" || out.NextCursor == cursor {
+			break
+		}
+		cursor = out.NextCursor
 	}
 	return tools, nil
 }
 
 func listCount(ctx context.Context, c Caller, method, field string) (int, error) {
-	raw, err := c.Call(ctx, method, map[string]any{})
-	if err != nil {
-		return 0, err
+	total := 0
+	cursor := ""
+	for page := 0; page < 100; page++ {
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		raw, err := c.Call(ctx, method, params)
+		if err != nil {
+			return 0, err
+		}
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return 0, err
+		}
+		var arr []json.RawMessage
+		if err := json.Unmarshal(m[field], &arr); err != nil {
+			return 0, err
+		}
+		total += len(arr)
+		var next string
+		_ = json.Unmarshal(m["nextCursor"], &next)
+		if next == "" || next == cursor {
+			break
+		}
+		cursor = next
 	}
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return 0, err
-	}
-	var arr []json.RawMessage
-	if err := json.Unmarshal(m[field], &arr); err != nil {
-		return 0, err
-	}
-	return len(arr), nil
+	return total, nil
 }
 
 func classifyErr(err error, s Server) string {

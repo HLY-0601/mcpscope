@@ -16,22 +16,22 @@ func PrometheusMetrics(stats []ToolStat) string {
 	b.WriteString("# HELP mcpscope_tool_calls_total Tool calls observed in capture.\n")
 	b.WriteString("# TYPE mcpscope_tool_calls_total counter\n")
 	for _, s := range sorted {
-		fmt.Fprintf(&b, "mcpscope_tool_calls_total{tool=%q} %d\n", s.Tool, s.Calls)
+		fmt.Fprintf(&b, "mcpscope_tool_calls_total{tool=\"%s\"} %d\n", promLabel(s.Tool), s.Calls)
 	}
 	b.WriteString("# HELP mcpscope_tool_errors_total Tool calls that returned an error.\n")
 	b.WriteString("# TYPE mcpscope_tool_errors_total counter\n")
 	for _, s := range sorted {
-		fmt.Fprintf(&b, "mcpscope_tool_errors_total{tool=%q} %d\n", s.Tool, s.Errors)
+		fmt.Fprintf(&b, "mcpscope_tool_errors_total{tool=\"%s\"} %d\n", promLabel(s.Tool), s.Errors)
 	}
 	b.WriteString("# HELP mcpscope_tool_blocked_total Tool calls blocked by policy.\n")
 	b.WriteString("# TYPE mcpscope_tool_blocked_total counter\n")
 	for _, s := range sorted {
-		fmt.Fprintf(&b, "mcpscope_tool_blocked_total{tool=%q} %d\n", s.Tool, s.Blocked)
+		fmt.Fprintf(&b, "mcpscope_tool_blocked_total{tool=\"%s\"} %d\n", promLabel(s.Tool), s.Blocked)
 	}
 	b.WriteString("# HELP mcpscope_tool_latency_ms_max Slowest observed call per tool.\n")
 	b.WriteString("# TYPE mcpscope_tool_latency_ms_max gauge\n")
 	for _, s := range sorted {
-		fmt.Fprintf(&b, "mcpscope_tool_latency_ms_max{tool=%q} %d\n", s.Tool, s.MaxMs)
+		fmt.Fprintf(&b, "mcpscope_tool_latency_ms_max{tool=\"%s\"} %d\n", promLabel(s.Tool), s.MaxMs)
 	}
 	b.WriteString("# HELP mcpscope_tool_latency_ms_avg Mean observed call latency per tool.\n")
 	b.WriteString("# TYPE mcpscope_tool_latency_ms_avg gauge\n")
@@ -40,7 +40,7 @@ func PrometheusMetrics(stats []ToolStat) string {
 		if s.Calls > 0 {
 			avg = s.TotalMs / int64(s.Calls)
 		}
-		fmt.Fprintf(&b, "mcpscope_tool_latency_ms_avg{tool=%q} %d\n", s.Tool, avg)
+		fmt.Fprintf(&b, "mcpscope_tool_latency_ms_avg{tool=\"%s\"} %d\n", s.Tool, avg)
 	}
 	return b.String()
 }
@@ -64,4 +64,11 @@ mcpscope_probe_p50_ms %d
 # TYPE mcpscope_audit_score gauge
 mcpscope_audit_score %d
 `, sum.Healthy, sum.Broken, sum.Tools, sum.P50Ms, audit.Score)
+}
+
+// promLabel escapes a label value per Prometheus exposition rules; a tool
+// name containing a quote or newline must not corrupt the whole scrape.
+func promLabel(v string) string {
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
+	return r.Replace(v)
 }

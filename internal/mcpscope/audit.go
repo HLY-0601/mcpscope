@@ -142,8 +142,12 @@ func AuditResults(results []ProbeResult) AuditReport {
 // HasSeverityAtLeast reports whether any finding meets the threshold.
 func (r AuditReport) HasSeverityAtLeast(level string) bool {
 	rank := map[string]int{"low": 0, "medium": 1, "high": 2}
+	threshold, ok := rank[level]
+	if !ok {
+		return false
+	}
 	for _, f := range r.Findings {
-		if rank[f.Severity] >= rank[level] {
+		if rank[f.Severity] >= threshold {
 			return true
 		}
 	}

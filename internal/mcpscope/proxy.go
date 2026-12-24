@@ -45,6 +45,17 @@ func LoadPolicy(path string) (Policy, error) {
 	if p.Default == "" {
 		p.Default = "allow"
 	}
+	if !strings.EqualFold(p.Default, "allow") && !strings.EqualFold(p.Default, "deny") {
+		return DefaultPolicy(), fmt.Errorf("policy %s: default %q is not allow|deny", path, p.Default)
+	}
+	for i, r := range p.Rules {
+		if strings.TrimSpace(r.Tool) == "" {
+			return DefaultPolicy(), fmt.Errorf("policy %s: rule %d has an empty tool pattern", path, i+1)
+		}
+		if !strings.EqualFold(r.Action, "allow") && !strings.EqualFold(r.Action, "deny") {
+			return DefaultPolicy(), fmt.Errorf("policy %s: rule %d action %q is not allow|deny", path, i+1, r.Action)
+		}
+	}
 	return p, nil
 }
 
@@ -59,11 +70,16 @@ func (p Policy) Allows(tool string) (bool, string) {
 }
 
 func matchTool(pattern, tool string) bool {
-	if pattern == "" || pattern == "*" {
+	if pattern == "" {
+		return false // an empty pattern must not silently match everything
+	}
+	if pattern == "*" {
 		return true
 	}
 	if strings.HasSuffix(pattern, "*") {
-		return strings.HasPrefix(tool, strings.TrimSuffix(pattern, "*"))
+		// Case-insensitive like the exact branch: a deny rule for shell_*
+		// must not be evadable by renaming the tool Shell_Exec.
+		return strings.HasPrefix(strings.ToLower(tool), strings.ToLower(strings.TrimSuffix(pattern, "*")))
 	}
 	return strings.EqualFold(pattern, tool)
 }
@@ -132,6 +148,9 @@ func (p *Proxy) run(ctx context.Context) error {
 
 	cmd := exec.Command(s.Command, s.Args...)
 	cmd.Env = append(os.Environ(), mapToEnvList(s.Env)...)
+	if s.Cwd != "" {
+		cmd.Dir = s.Cwd
+	}
 	childIn, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -167,9 +186,22 @@ func (p *Proxy) run(ctx context.Context) error {
 	select {
 	case err := <-childDone:
 		return err
-	case <-p.stop:
+	case <-ctx.Done():
 		_ = cmd.Process.Kill()
-		return nil
+		<-childDone
+		return ctx.Err()
+	case <-p.stop:
+		// Agent hung up: close child stdin so well-behaved servers exit on
+		// EOF, then force-kill and reap instead of leaving a zombie.
+		_ = childIn.Close()
+		select {
+		case err := <-childDone:
+			return err
+		case <-time.After(2 * time.Second):
+			_ = cmd.Process.Kill()
+			<-childDone
+			return nil
+		}
 	}
 }
 
@@ -182,8 +214,10 @@ func (p *Proxy) pumpClientToServer() {
 		if len(strings.TrimSpace(string(line))) == 0 {
 			continue
 		}
-		if blocked := p.inspectClientFrame(line); blocked {
+		if forward, blocked := p.inspectClientPayload(line); blocked {
 			continue
+		} else if forward != nil {
+			line = forward
 		}
 		p.stdinMu.Lock()
 		_, err := p.stdin.Write(append(line, '\n'))
@@ -236,7 +270,7 @@ func (p *Proxy) inspectClientFrame(line []byte) bool {
 			return true
 		}
 		p.rec.Record(ev)
-		if tool != "" {
+		if tool != "" && len(msg.ID) > 0 {
 			p.mu.Lock()
 			p.pending[idKey(msg.ID)] = time.Now().UnixMilli()
 			p.tools[idKey(msg.ID)] = tool
@@ -337,4 +371,35 @@ func (p *Proxy) Summary() string {
 		b.WriteString(line + "\n")
 	}
 	return b.String()
+}
+
+// inspectClientPayload handles a single frame or a JSON-RPC batch array.
+// A batch must not smuggle a denied tools/call past the policy: blocked
+// entries are answered locally and dropped, the rest is forwarded.
+func (p *Proxy) inspectClientPayload(line []byte) (forward []byte, allBlocked bool) {
+	trimmed := strings.TrimSpace(string(line))
+	if !strings.HasPrefix(trimmed, "[") {
+		return nil, p.inspectClientFrame(line)
+	}
+	var rawFrames []json.RawMessage
+	if err := json.Unmarshal(line, &rawFrames); err != nil {
+		return nil, p.inspectClientFrame(line)
+	}
+	var keep []json.RawMessage
+	for _, raw := range rawFrames {
+		if !p.inspectClientFrame(raw) {
+			keep = append(keep, raw)
+		}
+	}
+	if len(keep) == 0 {
+		return nil, true
+	}
+	if len(keep) == len(rawFrames) {
+		return nil, false
+	}
+	out, err := json.Marshal(keep)
+	if err != nil {
+		return nil, true
+	}
+	return out, false
 }

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -113,6 +114,36 @@ func configTargets() []configTarget {
 			Keys:   []string{"context_servers"},
 		},
 		{
+			Client: "gemini-cli",
+			Label:  "Gemini CLI",
+			Paths:  []string{"~/.gemini/settings.json"},
+			Keys:   []string{"mcpServers"},
+		},
+		{
+			Client: "qwen-code",
+			Label:  "Qwen Code",
+			Paths:  []string{"~/.qwen/settings.json"},
+			Keys:   []string{"mcpServers"},
+		},
+		{
+			Client: "kiro",
+			Label:  "Kiro",
+			Paths:  []string{"~/.kiro/settings/mcp.json"},
+			Keys:   []string{"mcpServers"},
+		},
+		{
+			Client: "codex",
+			Label:  "Codex",
+			Paths:  []string{"~/.codex/config.toml"},
+			Keys:   []string{"mcp_servers"},
+		},
+		{
+			Client: "dsh",
+			Label:  "DeepSeek Harness (dsh)",
+			Paths:  []string{"~/.dsh/mcp.json", "~/.dsh/settings.json"},
+			Keys:   stdioKeys,
+		},
+		{
 			Client: "project",
 			Label:  "Project (.mcp.json)",
 			Paths:  []string{".mcp.json", ".cursor/mcp.json", ".vscode/mcp.json"},
@@ -136,13 +167,30 @@ func Scan() ([]Server, []string, error) {
 				continue
 			}
 			scanned = append(scanned, abs)
-			found, err := parseConfigFile(t, abs, data)
+			var found []Server
+			if strings.HasSuffix(strings.ToLower(abs), ".toml") {
+				found, err = parseCodexTOML(t, abs, data)
+			} else {
+				found, err = parseConfigFile(t, abs, data)
+			}
 			if err != nil {
 				continue
 			}
 			servers = append(servers, found...)
 		}
 	}
+	// A config may match several keys (mcpServers + servers); keep one copy.
+	seen := map[string]bool{}
+	deduped := servers[:0]
+	for _, s := range servers {
+		k := s.Client + "\x00" + s.Name + "\x00" + s.ConfigPath
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		deduped = append(deduped, s)
+	}
+	servers = deduped
 	sort.SliceStable(servers, func(i, j int) bool {
 		if servers[i].Client != servers[j].Client {
 			return servers[i].Client < servers[j].Client
@@ -156,12 +204,50 @@ func parseConfigFile(t configTarget, path string, data []byte) ([]Server, error)
 	// Strip a trailing comma / BOM that some editors leave behind.
 	data = []byte(strings.TrimPrefix(string(data), "\ufeff"))
 	var root map[string]any
-	if err := json.Unmarshal(data, &root); err != nil {
+	if err := json.Unmarshal(stripJSONC(data), &root); err != nil {
 		return nil, err
 	}
 	var out []Server
+	// Claude Code keeps per-project servers under projects.<path>.mcpServers.
+	if projects, ok := root["projects"].(map[string]any); ok {
+		for projPath, pv := range projects {
+			pm, ok := pv.(map[string]any)
+			if !ok {
+				continue
+			}
+			if m, ok := pm["mcpServers"].(map[string]any); ok {
+				for name, ev := range m {
+					if entry, ok := ev.(map[string]any); ok {
+						if s, ok := normalizeServer(t, path, name, entry); ok {
+							if s.Cwd == "" {
+								s.Cwd = projPath
+							}
+							out = append(out, s)
+						}
+					}
+				}
+			}
+		}
+	}
 	for _, key := range t.Keys {
 		node := lookup(root, key)
+		// Continue-style configs use an array of {name, command, ...}.
+		if arr, ok := node.([]any); ok {
+			for _, item := range arr {
+				entry, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				name, _ := entry["name"].(string)
+				if name == "" {
+					continue
+				}
+				if s, ok := normalizeServer(t, path, name, entry); ok {
+					out = append(out, s)
+				}
+			}
+			continue
+		}
 		m, ok := node.(map[string]any)
 		if !ok {
 			continue
@@ -215,6 +301,31 @@ func normalizeServer(t configTarget, path, name string, entry map[string]any) (S
 	for _, k := range []string{"command", "cmd", "exec"} {
 		if v, ok := entry[k].(string); ok && v != "" {
 			s.Command = v
+			break
+		}
+		// Zed wraps it: "command": {"path": "...", "args": [...], "env": {...}}
+		if cm, ok := entry[k].(map[string]any); ok {
+			if v, ok := cm["path"].(string); ok {
+				s.Command = v
+			}
+			if arr, ok := cm["args"].([]any); ok {
+				for _, a := range arr {
+					if str, ok := a.(string); ok {
+						s.Args = append(s.Args, str)
+					}
+				}
+			}
+			if m, ok := cm["env"].(map[string]any); ok {
+				for ek, ev := range m {
+					s.Env[ek] = toString(ev)
+				}
+			}
+			break
+		}
+	}
+	for _, k := range []string{"cwd", "workingDirectory", "working_directory"} {
+		if v, ok := entry[k].(string); ok && v != "" {
+			s.Cwd = v
 			break
 		}
 	}
@@ -277,6 +388,7 @@ func normalizeServer(t configTarget, path, name string, entry map[string]any) (S
 			}
 		}
 	}
+	expandServerEnv(&s)
 	// Some clients wrap the real definition one level deep.
 	if s.Command == "" && s.URL == "" {
 		if inner, ok := entry["server"].(map[string]any); ok {
@@ -303,21 +415,165 @@ func toString(v any) string {
 }
 
 func trimFloat(f float64) string {
-	s := strings.TrimRight(strings.TrimRight(formatFloat(f), "0"), ".")
-	if s == "" {
-		return "0"
+	// NB: trimming trailing zeros textually turns 100 into "1".
+	return strconv.FormatFloat(f, 'f', -1, 64)
+}
+
+// expandServerEnv resolves $VAR / ${VAR} / ${env:VAR} references the way the
+// clients themselves do, so doctor launches what the client would launch.
+func expandServerEnv(s *Server) {
+	expand := func(v string) string {
+		v = strings.ReplaceAll(v, "${env:", "${")
+		return os.ExpandEnv(v)
 	}
-	return s
+	s.Command = expand(s.Command)
+	s.URL = expand(s.URL)
+	s.Cwd = expand(s.Cwd)
+	for i := range s.Args {
+		s.Args[i] = expand(s.Args[i])
+	}
+	for k, v := range s.Env {
+		s.Env[k] = expand(v)
+	}
+	for k, v := range s.Headers {
+		s.Headers[k] = expand(v)
+	}
 }
 
-func formatFloat(f float64) string {
-	// strconv-free keeps this file dependency-light; values here are tiny.
-	return strings.TrimSpace(jsonNumber(f))
+// stripJSONC removes // and /* */ comments and trailing commas (VS Code and
+// Zed settings are JSONC), respecting string literals.
+func stripJSONC(data []byte) []byte {
+	var out []byte
+	inStr, esc := false, false
+	for i := 0; i < len(data); i++ {
+		c := data[i]
+		if inStr {
+			out = append(out, c)
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch {
+		case c == '"':
+			inStr = true
+			out = append(out, c)
+		case c == '/' && i+1 < len(data) && data[i+1] == '/':
+			for i < len(data) && data[i] != '\n' {
+				i++
+			}
+			i--
+		case c == '/' && i+1 < len(data) && data[i+1] == '*':
+			i += 2
+			for i+1 < len(data) && !(data[i] == '*' && data[i+1] == '/') {
+				i++
+			}
+			i++
+		case c == ',':
+			// Drop the comma if the next non-space token closes a container.
+			j := i + 1
+			for j < len(data) && (data[j] == ' ' || data[j] == '\t' || data[j] == '\r' || data[j] == '\n') {
+				j++
+			}
+			if j < len(data) && (data[j] == '}' || data[j] == ']') {
+				continue
+			}
+			out = append(out, c)
+		default:
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
-func jsonNumber(f float64) string {
-	b, _ := json.Marshal(f)
-	return string(b)
+// parseCodexTOML reads Codex's ~/.codex/config.toml [mcp_servers.<name>]
+// tables. Deliberately a small subset parser: string keys, string arrays and
+// [mcp_servers.<name>.env] / .http_headers sub-tables — all Codex emits.
+func parseCodexTOML(t configTarget, path string, data []byte) ([]Server, error) {
+	servers := map[string]*Server{}
+	var order []string
+	get := func(name string) *Server {
+		if s, ok := servers[name]; ok {
+			return s
+		}
+		s := &Server{Name: name, Client: t.Client, ConfigPath: path,
+			Env: map[string]string{}, Headers: map[string]string{}}
+		servers[name] = s
+		order = append(order, name)
+		return s
+	}
+	section := ""
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section = strings.TrimSpace(line[1 : len(line)-1])
+			continue
+		}
+		parts := strings.Split(section, ".")
+		if len(parts) < 2 || parts[0] != "mcp_servers" {
+			continue
+		}
+		s := get(strings.Trim(parts[1], "\"'"))
+		eq := strings.Index(line, "=")
+		if eq < 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:eq])
+		val := strings.TrimSpace(line[eq+1:])
+		unquote := func(v string) string {
+			if u, err := strconv.Unquote(v); err == nil {
+				return u
+			}
+			return strings.Trim(v, "\"'")
+		}
+		if len(parts) >= 3 && (parts[2] == "env" || parts[2] == "http_headers") {
+			if parts[2] == "env" {
+				s.Env[key] = unquote(val)
+			} else {
+				s.Headers[key] = unquote(val)
+			}
+			continue
+		}
+		switch key {
+		case "command":
+			s.Command = unquote(val)
+		case "url":
+			s.URL = unquote(val)
+		case "cwd":
+			s.Cwd = unquote(val)
+		case "enabled":
+			if val == "false" {
+				s.Disabled = true
+			}
+		case "args":
+			for _, item := range strings.Split(strings.Trim(val, "[]"), ",") {
+				item = strings.TrimSpace(item)
+				if item != "" {
+					s.Args = append(s.Args, unquote(item))
+				}
+			}
+		}
+	}
+	var out []Server
+	for _, name := range order {
+		s := servers[name]
+		switch {
+		case s.Command != "":
+			s.Transport = TransportStdio
+		case s.URL != "":
+			s.Transport = TransportHTTP
+		}
+		expandServerEnv(s)
+		out = append(out, *s)
+	}
+	return out, nil
 }
 
 // Platform returns a short OS/arch tag for reports.

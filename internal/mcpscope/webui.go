@@ -1,7 +1,6 @@
 package mcpscope
 
 import (
-	"bufio"
 	"embed"
 	"encoding/json"
 	"fmt"
@@ -159,16 +158,25 @@ func streamFile(w http.ResponseWriter, flusher http.Flusher, path string, done <
 				f.Close()
 				continue
 			}
-			sc := bufio.NewScanner(f)
-			sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
-			for sc.Scan() {
-				line := strings.TrimSpace(sc.Text())
+			data, err := io.ReadAll(f)
+			if err != nil {
+				f.Close()
+				continue
+			}
+			// Only consume up to the last newline: a half-written line must
+			// be re-read whole next tick, not split and lost.
+			last := len(data)
+			for last > 0 && data[last-1] != '\n' {
+				last--
+			}
+			for _, line := range strings.Split(string(data[:last]), "\n") {
+				line = strings.TrimSpace(line)
 				if line == "" {
 					continue
 				}
 				fmt.Fprintf(w, "data: %s\n\n", line)
 			}
-			offset = fi.Size()
+			offset += int64(last)
 			f.Close()
 			flusher.Flush()
 		}

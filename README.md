@@ -9,7 +9,7 @@ One static binary. Zero dependencies. No account, no cloud, no telemetry.
 [![Go](https://img.shields.io/badge/go-1.23%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![deps](https://img.shields.io/badge/dependencies-0-brightgreen)](#design)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![tests](https://img.shields.io/badge/tests-23%20passing-brightgreen)](#verification)
+[![tests](https://img.shields.io/badge/tests-38%20passing-brightgreen)](#verification)
 
 ![mcpscope demo](docs/assets/demo.gif)
 
@@ -79,8 +79,12 @@ $ mcpscope scan
     everything               stdio  npx -y @modelcontextprotocol/server-everything
 ```
 
-It reads Claude Desktop, Claude Code, Cursor, VS Code, Windsurf, Cline,
-Continue, Zed and `./.mcp.json` — same normalized shape, both stdio and HTTP.
+It reads Claude Desktop, Claude Code (including per-project servers), Cursor,
+VS Code, Windsurf, Cline, Continue, Zed, Gemini CLI, Qwen Code, Kiro, Codex
+(`~/.codex/config.toml`), DeepSeek Harness (dsh) and `./.mcp.json` — same
+normalized shape, both stdio and HTTP. JSONC configs (comments, trailing
+commas), `$VAR`/`${env:VAR}` expansion and per-server `cwd` are handled the
+way the clients themselves handle them.
 
 ### 2. Which ones still work?
 
@@ -178,6 +182,9 @@ Any addition, removal or silent description edit is flagged. In CI:
 | `mcpscope policy` | `check` / `test` / `init` / `suggest` — lint and generate policy files |
 | `mcpscope diff` | diff two baselines (or baseline vs live), terminal + self-contained HTML |
 | `mcpscope metrics` | Prometheus text metrics from a capture (`--health` adds fleet gauges) |
+| `mcpscope export` | capture as CSV/JSON audit log, filter by tool/blocked/errors/date |
+| `mcpscope backup` | back up every client MCP config with manifest + SHA-256 |
+| `mcpscope restore` | restore a backup (hash-verified, keeps `.mcpscope-bak`) |
 | `mcpscope demo` | everything above with built-in fake servers — zero setup |
 
 Error classification is the useful bit: `launch_failed`, `handshake_failed`,
@@ -208,6 +215,26 @@ health report, and can POST the round JSON to a webhook you supply
 server *should* write files); `--json` for machines.
 
 ---
+
+## 2.1: export, backup/restore, more clients, hardening
+
+```bash
+mcpscope export --blocked-only --since 2026-12-01 > audit.csv   # who got blocked, when
+mcpscope export --format json --tool shell_exec --out calls.json
+mcpscope backup                       # ~/.mcpscope/backup-<date>/ + manifest.json
+mcpscope restore --from ~/.mcpscope/backup-20261224-191300 --dry-run
+mcpscope restore --from ~/.mcpscope/backup-20261224-191300
+```
+
+New discovery: Codex TOML, Gemini CLI, Qwen Code, Kiro and dsh configs, Claude
+Code per-project servers, Continue array entries, Zed nested commands.
+Hardening fixes that matter: `scan --json` / `doctor --json` no longer leak
+env/header secrets (values redacted, keys visible); a denied tool inside a
+JSON-RPC **batch** can no longer slip past the proxy; `tools/list` pagination
+(`nextCursor`) is followed and `inputSchema` is actually captured, so schema
+drift detection works against real servers; oversized frames are rejected
+instead of allocating gigabytes; policy files with invalid defaults/actions
+are refused at load; capture/baseline/backup files are written `0600`.
 
 ## Policy file
 
@@ -283,6 +310,8 @@ internal/mcpscope/
   diff.go                   baseline diff, terminal + HTML
   metrics.go                Prometheus text exposition
   httpproxy.go              streamable-HTTP intercepting proxy
+  export.go                 CSV/JSON audit-log export with filters
+  backup.go                 config backup/restore with hash manifest
 ```
 
 ---
@@ -296,7 +325,7 @@ $ go test ./... -race
 ok  github.com/HLY-0601/mcpscope/internal/mcpscope  4.2s
 ```
 
-23 tests, including:
+38 tests, including:
 
 - a real child process is spawned and handshaked (`TestProbeRealChildProcess`)
 - a server that prints non-JSON gets classified as `protocol_error`, not
@@ -305,6 +334,9 @@ ok  github.com/HLY-0601/mcpscope/internal/mcpscope  4.2s
   logs every byte it receives (`TestBlockedCallNeverReachesServer`)
 - both wire framings (`\n`-delimited and `Content-Length`) parse correctly
 - a new tool appearing after a baseline is detected as drift
+- a denied tool inside a JSON-RPC batch never reaches the server
+- `scan --json` redacts env/header secrets; JSONC and Codex TOML configs parse
+- backup → corrupt → restore round-trips, and a tampered backup is refused
 
 The GIF at the top of this README is generated from real command output by
 `docs/assets/make-demo-gif.py`.

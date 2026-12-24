@@ -13,7 +13,7 @@ import (
 	"github.com/HLY-0601/mcpscope/internal/mcpscope"
 )
 
-const version = "2.0.0"
+const version = mcpscope.Version
 
 func main() {
 	if len(os.Args) < 2 {
@@ -51,6 +51,12 @@ func main() {
 		cmdDiff(args)
 	case "metrics":
 		cmdMetrics(args)
+	case "export":
+		cmdExport(args)
+	case "backup":
+		cmdBackup(args)
+	case "restore":
+		cmdRestore(args)
 	case "completions":
 		shell := "bash"
 		if len(args) > 0 {
@@ -99,6 +105,9 @@ COMMANDS
   policy      check|test|init|suggest — lint and generate policy files
   diff        diff two baselines (or baseline vs live), terminal + HTML
   metrics     Prometheus text metrics from a capture
+  export      export a capture as CSV/JSON audit log (filterable)
+  backup      back up every client MCP config (with manifest + hashes)
+  restore     restore configs from a backup (verifies hashes first)
   completions print shell completion script (bash|zsh|fish)
   demo        try everything with built-in fake servers (no setup)
 
@@ -824,5 +833,118 @@ func cmdMetrics(args []string) {
 	if *health {
 		results := probeFleet("", 20*time.Second)
 		fmt.Print(mcpscope.HealthMetrics(mcpscope.Summarize(results), mcpscope.AuditResults(results)))
+	}
+}
+
+func cmdExport(args []string) {
+	fs := flag.NewFlagSet("export", flag.ExitOnError)
+	capture := fs.String("capture", "", "capture file")
+	format := fs.String("format", "csv", "csv|json")
+	tool := fs.String("tool", "", "only this tool")
+	blocked := fs.Bool("blocked-only", false, "only policy-blocked calls")
+	errorsOnly := fs.Bool("errors-only", false, "only error responses")
+	since := fs.String("since", "", "from date (2006-01-02 or RFC3339)")
+	until := fs.String("until", "", "to date (2006-01-02 or RFC3339)")
+	out := fs.String("out", "", "write here instead of stdout")
+	_ = fs.Parse(args)
+	path := *capture
+	if path == "" {
+		path = mcpscope.DefaultCapturePath()
+	}
+	events, err := mcpscope.ReadEvents(path, 0)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mcpscope: cannot read capture:", err)
+		os.Exit(2)
+	}
+	sinceT, err := mcpscope.ParseExportTime(*since)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mcpscope:", err)
+		os.Exit(2)
+	}
+	untilT, err := mcpscope.ParseExportTime(*until)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mcpscope:", err)
+		os.Exit(2)
+	}
+	events = mcpscope.FilterEvents(events, mcpscope.ExportFilter{
+		Tool: *tool, BlockedOnly: *blocked, ErrorsOnly: *errorsOnly,
+		Since: sinceT, Until: untilT,
+	})
+	w := os.Stdout
+	if *out != "" {
+		f, err := os.OpenFile(*out, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope:", err)
+			os.Exit(2)
+		}
+		defer f.Close()
+		w = f
+	}
+	switch *format {
+	case "csv":
+		err = mcpscope.ExportCSV(w, events)
+	case "json":
+		err = mcpscope.ExportJSON(w, events)
+	default:
+		fmt.Fprintf(os.Stderr, "mcpscope: unknown format %q (want csv|json)\n", *format)
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mcpscope:", err)
+		os.Exit(1)
+	}
+	if *out != "" {
+		fmt.Fprintf(os.Stderr, "  exported %d event(s) to %s\n", len(events), *out)
+	}
+}
+
+func cmdBackup(args []string) {
+	fs := flag.NewFlagSet("backup", flag.ExitOnError)
+	out := fs.String("out", "", "backup directory (default ~/.mcpscope/backup-<date>)")
+	_ = fs.Parse(args)
+	dir := *out
+	if dir == "" {
+		home, _ := os.UserHomeDir()
+		dir = filepath.Join(home, ".mcpscope", "backup-"+time.Now().Format("20060102-150405"))
+	}
+	man, err := mcpscope.BackupConfigs(dir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mcpscope:", err)
+		os.Exit(1)
+	}
+	fmt.Printf("  backed up %d config file(s) to %s\n", len(man.Files), dir)
+	for _, f := range man.Files {
+		fmt.Printf("    %-16s %s (%d bytes)\n", f.Client, f.Source, f.Size)
+	}
+	fmt.Println("  restore with: mcpscope restore --from " + dir)
+}
+
+func cmdRestore(args []string) {
+	fs := flag.NewFlagSet("restore", flag.ExitOnError)
+	from := fs.String("from", "", "backup directory")
+	dryRun := fs.Bool("dry-run", false, "show what would be restored, write nothing")
+	_ = fs.Parse(args)
+	if *from == "" && fs.NArg() > 0 {
+		*from = fs.Arg(0)
+	}
+	if *from == "" {
+		fmt.Fprintln(os.Stderr, "usage: mcpscope restore --from DIR [--dry-run]")
+		os.Exit(2)
+	}
+	restored, err := mcpscope.RestoreConfigs(*from, *dryRun)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mcpscope:", err)
+		os.Exit(1)
+	}
+	verb := "restored"
+	if *dryRun {
+		verb = "would restore"
+	}
+	fmt.Printf("  %s %d config file(s):\n", verb, len(restored))
+	for _, p := range restored {
+		fmt.Println("    " + p)
+	}
+	if !*dryRun {
+		fmt.Println("  previous contents kept next to each file as .mcpscope-bak")
 	}
 }
