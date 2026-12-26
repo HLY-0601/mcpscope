@@ -152,10 +152,26 @@ func configTargets() []configTarget {
 	}
 }
 
+// ScanError is a config file that exists but could not be parsed — the
+// servers in it are invisible to every other command, so it must not be
+// silently swallowed.
+type ScanError struct {
+	Client string `json:"client"`
+	Path   string `json:"path"`
+	Error  string `json:"error"`
+}
+
 // Scan discovers every MCP server configured on this machine.
 func Scan() ([]Server, []string, error) {
+	servers, scanned, _ := ScanDetailed()
+	return servers, scanned, nil
+}
+
+// ScanDetailed is Scan plus per-file parse errors.
+func ScanDetailed() ([]Server, []string, []ScanError) {
 	var servers []Server
 	var scanned []string
+	var scanErrs []ScanError
 	for _, t := range configTargets() {
 		for _, path := range t.candidates() {
 			abs, err := filepath.Abs(path)
@@ -174,6 +190,7 @@ func Scan() ([]Server, []string, error) {
 				found, err = parseConfigFile(t, abs, data)
 			}
 			if err != nil {
+				scanErrs = append(scanErrs, ScanError{Client: t.Client, Path: abs, Error: err.Error()})
 				continue
 			}
 			servers = append(servers, found...)
@@ -197,7 +214,7 @@ func Scan() ([]Server, []string, error) {
 		}
 		return servers[i].Name < servers[j].Name
 	})
-	return servers, scanned, nil
+	return servers, scanned, scanErrs
 }
 
 func parseConfigFile(t configTarget, path string, data []byte) ([]Server, error) {

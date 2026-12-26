@@ -39,7 +39,8 @@ func HTTPProxyHandler(opts HTTPProxyOptions, rec *Recorder) http.Handler {
 		frames := parseRPCFrames(body)
 		var blocked []rpcMessage
 		var blockedTools []string
-		for _, fr := range frames {
+		blockedIdx := map[int]bool{}
+		for i, fr := range frames {
 			if fr.Method != "tools/call" {
 				continue
 			}
@@ -53,16 +54,23 @@ func HTTPProxyHandler(opts HTTPProxyOptions, rec *Recorder) http.Handler {
 				ev.Kind = "blocked"
 				ev.Blocked = true
 				ev.Note = "rule " + rule
-				blocked = append(blocked, fr)
-				blockedTools = append(blockedTools, tool)
+				blockedIdx[i] = true
+				if len(fr.ID) > 0 { // notifications get no reply frame
+					blocked = append(blocked, fr)
+					blockedTools = append(blockedTools, tool)
+				}
 			} else if !allowed {
 				ev.Note = "dry-run violation, rule " + rule
 			}
 			rec.Record(ev)
 			rec.Observe(ev)
 		}
-		if len(blocked) > 0 && len(blocked) == len(frames) {
+		if len(frames) > 0 && len(blockedIdx) == len(frames) {
 			// Every frame blocked: answer locally, upstream never sees it.
+			if len(blocked) == 0 { // only notifications: nothing to answer
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			if len(frames) == 1 {
 				_ = json.NewEncoder(w).Encode(blockedReply(blocked[0], blockedTools[0]))
@@ -75,19 +83,15 @@ func HTTPProxyHandler(opts HTTPProxyOptions, rec *Recorder) http.Handler {
 			}
 			return
 		}
-		if len(blocked) > 0 {
-			// Mixed batch: drop blocked frames, forward the rest. The agent
+		if len(blockedIdx) > 0 {
+			// Mixed batch: drop blocked frames (by position — ids can repeat
+			// or be absent on notifications), forward the rest. The agent
 			// still gets errors for blocked ids merged into the reply.
 			var keep []json.RawMessage
-			blockedIDs := map[string]bool{}
-			for _, fr := range blocked {
-				blockedIDs[idKey(fr.ID)] = true
-			}
 			var rawFrames []json.RawMessage
 			_ = json.Unmarshal(body, &rawFrames)
-			for _, raw := range rawFrames {
-				var fr rpcMessage
-				if json.Unmarshal(raw, &fr) == nil && blockedIDs[idKey(fr.ID)] && fr.Method == "tools/call" {
+			for i, raw := range rawFrames {
+				if blockedIdx[i] {
 					continue
 				}
 				keep = append(keep, raw)
@@ -207,7 +211,7 @@ func RunHTTPProxy(ctx context.Context, opts HTTPProxyOptions) error {
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{Handler: HTTPProxyHandler(opts, rec)}
+	srv := &http.Server{Handler: HTTPProxyHandler(opts, rec), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	go func() {
 		<-ctx.Done()
 		_ = srv.Close()

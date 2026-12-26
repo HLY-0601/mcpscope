@@ -2,10 +2,8 @@ package mcpscope
 
 import "encoding/json"
 
-import "strings"
-
 // Version is the mcpscope release version (single source of truth).
-const Version = "2.2.0"
+const Version = "2.3.0"
 
 // Transport is how a server is reached.
 type Transport string
@@ -49,6 +47,8 @@ func (s Server) MarshalJSON() ([]byte, error) {
 	clone := s
 	clone.Env = redact(s.Env)
 	clone.Headers = redact(s.Headers)
+	clone.Args = RedactArgs(s.Args)
+	clone.URL = RedactURL(s.URL)
 	return json.Marshal((*Alias)(&clone))
 }
 
@@ -57,21 +57,9 @@ func (s Server) Key() string {
 	return s.Client + "/" + s.Name
 }
 
-// Display renders the launch line the way the user wrote it.
-func (s Server) Display() string {
-	if s.Transport == TransportStdio {
-		parts := append([]string{s.Command}, s.Args...)
-		out := strings.Join(parts, " ")
-		if out == "" {
-			out = "(no command)"
-		}
-		return out
-	}
-	if s.URL == "" {
-		return "(no url)"
-	}
-	return s.URL
-}
+// Display renders the launch line with secrets masked (see redact.go):
+// scan output gets screenshotted and pasted into issues.
+func (s Server) Display() string { return s.RedactedDisplay() }
 
 // Tool is a tool advertised by a server.
 type Tool struct {

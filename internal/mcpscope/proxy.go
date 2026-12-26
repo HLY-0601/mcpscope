@@ -266,12 +266,26 @@ func (p *Proxy) inspectClientFrame(line []byte) bool {
 			ev.Blocked = true
 			p.rec.Record(ev)
 			p.rec.Observe(ev)
-			p.replyBlocked(msg, tool, rule, len(args))
+			if len(msg.ID) > 0 { // never reply to a notification
+				p.replyBlocked(msg, tool, rule, len(args))
+			}
 			return true
 		}
 		p.rec.Record(ev)
 		if tool != "" && len(msg.ID) > 0 {
 			p.mu.Lock()
+			if len(p.pending) >= 10000 {
+				// Responses that never arrive must not grow this forever.
+				var oldest string
+				var oldestMs int64 = 1 << 62
+				for k, v := range p.pending {
+					if v < oldestMs {
+						oldest, oldestMs = k, v
+					}
+				}
+				delete(p.pending, oldest)
+				delete(p.tools, oldest)
+			}
 			p.pending[idKey(msg.ID)] = time.Now().UnixMilli()
 			p.tools[idKey(msg.ID)] = tool
 			p.mu.Unlock()

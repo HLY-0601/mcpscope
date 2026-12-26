@@ -15,6 +15,8 @@ import (
 type Baseline struct {
 	CreatedAt time.Time              `json:"createdAt"`
 	Servers   map[string]ServerPrint `json:"servers"`
+	// Signature is an HMAC-SHA256 over the rest of the document (sign.go).
+	Signature string `json:"signature,omitempty"`
 }
 
 // ServerPrint captures what a server advertised at one point in time.
@@ -137,11 +139,11 @@ func Diff(base Baseline, results []ProbeResult) []Drift {
 	var out []Drift
 	seen := map[string]bool{}
 	for _, r := range results {
+		key := r.Server.Key()
+		seen[key] = true // present-but-broken is not "gone"
 		if !r.OK {
 			continue
 		}
-		key := r.Server.Key()
-		seen[key] = true
 		cur := PrintResult(r)
 		old, ok := base.Servers[key]
 		if !ok {

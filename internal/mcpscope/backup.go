@@ -117,10 +117,52 @@ func LoadBackupManifest(dir string) (BackupManifest, error) {
 // RestoreConfigs writes a verified backup back to the original paths.
 // The current file (if any) is first copied to <path>.mcpscope-bak so a
 // restore is itself reversible. dryRun reports without writing.
+//
+// Manifest Source paths are not trusted: a crafted backup must not turn
+// restore into an arbitrary-file write. Sources must live under the user's
+// home directory or the current working directory (where client configs
+// and .mcp.json actually live); RestoreConfigsForce lifts that guard.
 func RestoreConfigs(dir string, dryRun bool) ([]string, error) {
+	return restoreConfigs(dir, dryRun, false)
+}
+
+// RestoreConfigsForce is RestoreConfigs without the source-path guard.
+func RestoreConfigsForce(dir string, dryRun bool) ([]string, error) {
+	return restoreConfigs(dir, dryRun, true)
+}
+
+func restoreSourceAllowed(source string) bool {
+	abs, err := filepath.Abs(source)
+	if err != nil {
+		return false
+	}
+	roots := []string{}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		roots = append(roots, home)
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		roots = append(roots, cwd)
+	}
+	for _, root := range roots {
+		rel, err := filepath.Rel(root, abs)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func restoreConfigs(dir string, dryRun, force bool) ([]string, error) {
 	man, err := LoadBackupManifest(dir)
 	if err != nil {
 		return nil, err
+	}
+	if !force {
+		for _, f := range man.Files {
+			if !restoreSourceAllowed(f.Source) {
+				return nil, fmt.Errorf("refusing to restore %s: outside home and working directory (use --force if this backup is really yours)", f.Source)
+			}
+		}
 	}
 	var restored []string
 	for _, f := range man.Files {

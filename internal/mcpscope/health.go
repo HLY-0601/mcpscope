@@ -67,12 +67,14 @@ func RunHealthWatch(ctx context.Context, servers []Server, opt HealthOptions) []
 			now := "broken"
 			if r.OK {
 				now = "healthy"
+			} else if r.ErrorKind == ErrDisabled {
+				now = "disabled"
 			}
 			prev, seen := state[key]
 			if !seen {
 				prev = "new"
 			}
-			if prev != now {
+			if prev != now && !(prev == "new" && now == "disabled") {
 				tr := HealthTransition{
 					At: time.Now(), Server: key, From: prev, To: now,
 					Error: r.Error, TotalMs: r.TotalMs,

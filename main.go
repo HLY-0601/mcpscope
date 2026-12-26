@@ -61,6 +61,10 @@ func main() {
 		cmdHealth(args)
 	case "lint":
 		cmdLint(args)
+	case "bench":
+		cmdBench(args)
+	case "merge":
+		cmdMerge(args)
 	case "completions":
 		shell := "bash"
 		if len(args) > 0 {
@@ -114,6 +118,8 @@ COMMANDS
   restore     restore configs from a backup (verifies hashes first)
   health      probe on an interval, print only state changes (break/recover)
   lint        static config check: duplicates, dead commands, cleartext http…
+  bench       latency benchmark: cold-start + handshake/ping/tools-list percentiles
+  merge       fold every client's servers into one mcpServers document
   completions print shell completion script (bash|zsh|fish)
   demo        try everything with built-in fake servers (no setup)
 
@@ -125,6 +131,9 @@ EXAMPLES
   mcpscope doctor              # warns when a server starts advertising new tools
   mcpscope proxy --name filesystem --deny shell_exec --deny "http_*"
   mcpscope proxy --policy mcpscope.policy.json
+  mcpscope bench --rounds 10
+  mcpscope audit --sarif audit.sarif
+  mcpscope baseline --sign && mcpscope doctor --verify-baseline
   mcpscope ui
   mcpscope demo
 
@@ -161,9 +170,9 @@ func cmdScan(args []string) {
 	asJSON := fs.Bool("json", false, "machine-readable output")
 	_ = fs.Parse(args)
 
-	servers, scanned, _ := mcpscope.Scan()
+	servers, scanned, scanErrs := mcpscope.ScanDetailed()
 	if *asJSON {
-		out := map[string]any{"servers": servers, "configsScanned": scanned}
+		out := map[string]any{"servers": servers, "configsScanned": scanned, "configErrors": scanErrs}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(out)
@@ -195,6 +204,9 @@ func cmdScan(args []string) {
 		}
 		fmt.Println()
 	}
+	for _, e := range scanErrs {
+		fmt.Fprintf(os.Stderr, "  ⚠ %s config does not parse: %s (%s)\n", e.Client, e.Path, e.Error)
+	}
 	fmt.Printf("  %d server(s). next: mcpscope doctor\n", len(servers))
 }
 
@@ -209,6 +221,8 @@ func cmdDoctor(args []string) {
 	tools := fs.Bool("tools", true, "list tools")
 	noDrift := fs.Bool("no-drift", false, "skip baseline comparison")
 	failOnDrift := fs.Bool("fail-on-drift", false, "exit 3 when the tool surface changed")
+	sarifOut := fs.String("sarif", "", "also write SARIF (GitHub code scanning) to this file")
+	verifyBaseline := fs.Bool("verify-baseline", false, "fail (exit 6) if the baseline signature is missing/invalid")
 	_ = fs.Parse(args)
 
 	all, _, _ := mcpscope.Scan()
@@ -238,10 +252,38 @@ func cmdDoctor(args []string) {
 	results := mcpscope.Doctor(context.Background(), servers, opt)
 
 	var drifts []mcpscope.Drift
-	if !*noDrift {
+	if !*noDrift || *verifyBaseline {
 		if base, err := mcpscope.LoadBaseline(""); err == nil {
-			drifts = mcpscope.Diff(base, results)
+			if *verifyBaseline {
+				key, kerr := mcpscope.LoadBaselineKey()
+				if kerr != nil {
+					fmt.Fprintln(os.Stderr, "mcpscope:", kerr)
+					os.Exit(6)
+				}
+				if verr := mcpscope.VerifyBaseline(base, key); verr != nil {
+					fmt.Fprintln(os.Stderr, "mcpscope: baseline verification failed:", verr)
+					os.Exit(6)
+				}
+			}
+			if !*noDrift {
+				drifts = mcpscope.Diff(base, results)
+			}
+		} else if *verifyBaseline {
+			fmt.Fprintln(os.Stderr, "mcpscope: no baseline to verify — run `mcpscope baseline --sign`")
+			os.Exit(6)
 		}
+	}
+	if *sarifOut != "" {
+		data, err := mcpscope.DoctorSARIF(results, drifts)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope:", err)
+			os.Exit(2)
+		}
+		if err := os.WriteFile(*sarifOut, append(data, '\n'), 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope:", err)
+			os.Exit(2)
+		}
+		fmt.Fprintf(os.Stderr, "  sarif: %s\n", *sarifOut)
 	}
 
 	if *asJSON {
@@ -375,6 +417,8 @@ func cmdBaseline(args []string) {
 	fs := flag.NewFlagSet("baseline", flag.ExitOnError)
 	path := fs.String("file", "", "baseline file (default ~/.mcpscope/baseline.json)")
 	show := fs.Bool("show", false, "print the current baseline and exit")
+	sign := fs.Bool("sign", false, "HMAC-sign the baseline (tamper-evident drift detection)")
+	verify := fs.Bool("verify", false, "verify the baseline signature and exit")
 	_ = fs.Parse(args)
 
 	if *show {
@@ -389,10 +433,40 @@ func cmdBaseline(args []string) {
 		return
 	}
 
+	if *verify {
+		base, err := mcpscope.LoadBaseline(*path)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope: no baseline yet")
+			os.Exit(1)
+		}
+		key, err := mcpscope.LoadBaselineKey()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope:", err)
+			os.Exit(6)
+		}
+		if err := mcpscope.VerifyBaseline(base, key); err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope: baseline verification failed:", err)
+			os.Exit(6)
+		}
+		fmt.Println("  baseline signature ok")
+		return
+	}
+
 	servers, _, _ := mcpscope.Scan()
 	opt := mcpscope.DefaultDoctorOptions()
 	results := mcpscope.Doctor(context.Background(), servers, opt)
 	base := mcpscope.BuildBaseline(results)
+	if *sign {
+		key, err := mcpscope.LoadBaselineKey()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope:", err)
+			os.Exit(2)
+		}
+		if err := mcpscope.SignBaseline(&base, key); err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope:", err)
+			os.Exit(2)
+		}
+	}
 	if err := mcpscope.SaveBaseline(*path, base); err != nil {
 		fmt.Fprintln(os.Stderr, "mcpscope:", err)
 		os.Exit(2)
@@ -621,10 +695,23 @@ func cmdAudit(args []string) {
 	asJSON := fs.Bool("json", false, "machine-readable output")
 	client := fs.String("client", "", "only this client")
 	failOn := fs.String("fail-on", "", "exit 4 when a finding at this severity exists (low|medium|high)")
+	sarifOut := fs.String("sarif", "", "also write SARIF (GitHub code scanning) to this file")
 	timeout := fs.Duration("timeout", 20*time.Second, "per-server timeout")
 	_ = fs.Parse(args)
 	results := probeFleet(*client, *timeout)
 	rep := mcpscope.AuditResults(results)
+	if *sarifOut != "" {
+		data, err := mcpscope.AuditSARIF(rep)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope:", err)
+			os.Exit(2)
+		}
+		if err := os.WriteFile(*sarifOut, append(data, '\n'), 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope:", err)
+			os.Exit(2)
+		}
+		fmt.Fprintf(os.Stderr, "  sarif: %s\n", *sarifOut)
+	}
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -978,6 +1065,7 @@ func cmdRestore(args []string) {
 	fs := flag.NewFlagSet("restore", flag.ExitOnError)
 	from := fs.String("from", "", "backup directory")
 	dryRun := fs.Bool("dry-run", false, "show what would be restored, write nothing")
+	force := fs.Bool("force", false, "allow restoring to paths outside home/working directory")
 	_ = fs.Parse(args)
 	if *from == "" && fs.NArg() > 0 {
 		*from = fs.Arg(0)
@@ -986,7 +1074,11 @@ func cmdRestore(args []string) {
 		fmt.Fprintln(os.Stderr, "usage: mcpscope restore --from DIR [--dry-run]")
 		os.Exit(2)
 	}
-	restored, err := mcpscope.RestoreConfigs(*from, *dryRun)
+	restoreFn := mcpscope.RestoreConfigs
+	if *force {
+		restoreFn = mcpscope.RestoreConfigsForce
+	}
+	restored, err := restoreFn(*from, *dryRun)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "mcpscope:", err)
 		os.Exit(1)
@@ -1058,8 +1150,9 @@ func cmdLint(args []string) {
 	fs := flag.NewFlagSet("lint", flag.ExitOnError)
 	asJSON := fs.Bool("json", false, "machine-readable output")
 	client := fs.String("client", "", "only this client")
+	sarifOut := fs.String("sarif", "", "also write SARIF (GitHub code scanning) to this file")
 	_ = fs.Parse(args)
-	all, scanned, _ := mcpscope.Scan()
+	all, scanned, scanErrs := mcpscope.ScanDetailed()
 	var servers []mcpscope.Server
 	for _, s := range all {
 		if *client == "" || strings.EqualFold(s.Client, *client) {
@@ -1067,22 +1160,145 @@ func cmdLint(args []string) {
 		}
 	}
 	issues := mcpscope.LintServers(servers)
+	if *sarifOut != "" {
+		data, err := mcpscope.LintSARIF(issues, scanErrs)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope:", err)
+			os.Exit(2)
+		}
+		if err := os.WriteFile(*sarifOut, append(data, '\n'), 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope:", err)
+			os.Exit(2)
+		}
+		fmt.Fprintf(os.Stderr, "  sarif: %s\n", *sarifOut)
+	}
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(map[string]any{"configsScanned": scanned, "servers": len(servers), "issues": issues})
+		_ = enc.Encode(map[string]any{"configsScanned": scanned, "servers": len(servers), "issues": issues, "configErrors": scanErrs})
 	} else {
 		fmt.Printf("  linted %d server(s) from %d config file(s)\n\n", len(servers), len(scanned))
-		if len(issues) == 0 {
+		if len(issues) == 0 && len(scanErrs) == 0 {
 			fmt.Println("  clean — no config problems found")
+		}
+		for _, e := range scanErrs {
+			fmt.Printf("  %-7s %-28s config does not parse: %s (%s)\n", "ERROR", e.Client, e.Path, e.Error)
 		}
 		for _, is := range issues {
 			fmt.Printf("  %-7s %-28s %s\n", strings.ToUpper(is.Severity), is.Server, is.Message)
 		}
 	}
+	if len(scanErrs) > 0 {
+		os.Exit(1)
+	}
 	for _, is := range issues {
 		if is.Severity == "error" {
 			os.Exit(1)
 		}
+	}
+}
+
+func cmdBench(args []string) {
+	fs := flag.NewFlagSet("bench", flag.ExitOnError)
+	rounds := fs.Int("rounds", 5, "measurement rounds per server")
+	warm := fs.Bool("warm", false, "reuse one connection (steady-state ping/tools-list)")
+	asJSON := fs.Bool("json", false, "machine-readable output")
+	client := fs.String("client", "", "only this client")
+	name := fs.String("name", "", "only this server name")
+	timeout := fs.Duration("timeout", 20*time.Second, "per-round timeout")
+	_ = fs.Parse(args)
+	all, _, _ := mcpscope.Scan()
+	var servers []mcpscope.Server
+	for _, s := range all {
+		if *client != "" && !strings.EqualFold(s.Client, *client) {
+			continue
+		}
+		if *name != "" && !strings.EqualFold(s.Name, *name) {
+			continue
+		}
+		servers = append(servers, s)
+	}
+	if len(servers) == 0 {
+		fmt.Println("  no MCP servers configured. run `mcpscope demo` first.")
+		return
+	}
+	mode := "cold (restart every round)"
+	if *warm {
+		mode = "warm (one connection)"
+	}
+	if !*asJSON {
+		fmt.Printf("  benching %d server(s), %d rounds, %s — initialize/ping/tools-list only, no tools called\n\n",
+			len(servers), *rounds, mode)
+	}
+	results := mcpscope.BenchFleet(context.Background(), servers, mcpscope.BenchOptions{
+		Rounds: *rounds, Warm: *warm, Timeout: *timeout,
+	})
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(results)
+	} else {
+		fmt.Printf("  %-30s %6s %6s %6s %6s %6s %s\n", "SERVER", "START", "SHAKE", "PING", "TOOLS", "TOTAL", "(p50 ms)")
+		for _, r := range results {
+			fmt.Printf("  %-30s %6d %6d %6d %6d %6d  %d/%d ok, %d tools, total p95 %dms max %dms\n",
+				r.Server, r.Start.P50Ms, r.Handshake.P50Ms, r.Ping.P50Ms, r.ToolsList.P50Ms, r.Total.P50Ms,
+				r.OK, r.Rounds, r.ToolCount, r.Total.P95Ms, r.Total.MaxMs)
+			for _, e := range r.Errors {
+				fmt.Printf("    ⚠ %s\n", e)
+			}
+		}
+	}
+	for _, r := range results {
+		if r.OK < r.Rounds {
+			os.Exit(1)
+		}
+	}
+}
+
+func cmdMerge(args []string) {
+	fs := flag.NewFlagSet("merge", flag.ExitOnError)
+	out := fs.String("out", "", "write merged document here (default stdout)")
+	priority := fs.String("priority", "", "comma-separated clients in conflict-winning order")
+	redact := fs.Bool("redact", false, "mask env/header/secret-arg values (for sharing)")
+	_ = fs.Parse(args)
+	servers, _, scanErrs := mcpscope.ScanDetailed()
+	for _, e := range scanErrs {
+		fmt.Fprintf(os.Stderr, "  ⚠ %s config does not parse, skipped: %s (%s)\n", e.Client, e.Path, e.Error)
+	}
+	if len(servers) == 0 {
+		fmt.Fprintln(os.Stderr, "mcpscope: no MCP servers configured")
+		os.Exit(1)
+	}
+	var prio []string
+	if *priority != "" {
+		for _, c := range strings.Split(*priority, ",") {
+			prio = append(prio, strings.TrimSpace(c))
+		}
+	}
+	res := mcpscope.MergeServers(servers, prio, *redact)
+	data, err := json.MarshalIndent(res.Document, "", "  ")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mcpscope:", err)
+		os.Exit(2)
+	}
+	for _, c := range res.Conflicts {
+		fmt.Fprintf(os.Stderr, "  ⚠ conflict %q defined by %s — kept %s (use --priority to choose)\n",
+			c.Name, strings.Join(c.Clients, ", "), c.Kept)
+	}
+	if res.Deduped > 0 {
+		fmt.Fprintf(os.Stderr, "  folded %d identical duplicate definition(s)\n", res.Deduped)
+	}
+	if *out != "" {
+		// Runnable merged configs contain API keys: owner-only.
+		if err := os.WriteFile(*out, append(data, '\n'), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, "mcpscope:", err)
+			os.Exit(2)
+		}
+		fmt.Fprintf(os.Stderr, "  wrote %s (0600 — it contains your env/header values; --redact to share)\n", *out)
+		return
+	}
+	fmt.Println(string(data))
+	if !*redact {
+		fmt.Fprintln(os.Stderr, "  note: output contains env/header values as configured; --redact to mask")
 	}
 }

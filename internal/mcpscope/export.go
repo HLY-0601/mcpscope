@@ -61,9 +61,9 @@ func ExportCSV(w io.Writer, events []Event) error {
 		if ev.TS > 0 {
 			ts = time.UnixMilli(ev.TS).Format(time.RFC3339)
 		}
-		row := []string{ts, ev.Dir, ev.Kind, ev.Method, ev.Tool,
+		row := []string{ts, ev.Dir, ev.Kind, csvSafe(ev.Method), csvSafe(ev.Tool),
 			strconv.Itoa(ev.Bytes), strconv.FormatInt(ev.DurationMs, 10),
-			strconv.FormatBool(ev.IsError), strconv.FormatBool(ev.Blocked), ev.Note}
+			strconv.FormatBool(ev.IsError), strconv.FormatBool(ev.Blocked), csvSafe(ev.Note)}
 		if err := cw.Write(row); err != nil {
 			return err
 		}
@@ -97,4 +97,18 @@ func ParseExportTime(v string) (time.Time, error) {
 		return t, nil
 	}
 	return time.Time{}, fmt.Errorf("bad time %q (want 2006-01-02 or RFC3339)", v)
+}
+
+// csvSafe neutralizes spreadsheet formula injection: a tool name or note
+// starting with = + - @ (or tab/CR) would execute as a formula when the
+// audit log is opened in Excel/Sheets.
+func csvSafe(v string) string {
+	if v == "" {
+		return v
+	}
+	switch v[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + v
+	}
+	return v
 }

@@ -52,7 +52,6 @@ var toolRules = []auditRule{
 }
 
 var (
-	reUnpinned   = regexp.MustCompile(`(?i)\b(npx|uvx|pipx|bunx)\b.*\s-y\b|\b(npx|uvx)\s+(-y\s+)?[^\s@]+(\s|$)`)
 	reSecretEnv  = regexp.MustCompile(`(?i)(key|token|secret|password|credential)`)
 	reCurlPipeSh = regexp.MustCompile(`(?i)(curl|wget)[^|]*\|\s*(sh|bash)`)
 )
@@ -94,7 +93,7 @@ func AuditResults(results []ProbeResult) AuditReport {
 		launch := r.Server.Display()
 		if reCurlPipeSh.MatchString(launch) {
 			add("", "high", "curl-pipe-shell", launch, 30)
-		} else if r.Server.Transport == TransportStdio && reUnpinned.MatchString(launch) && !strings.Contains(launch, "@") {
+		} else if r.Server.Transport == TransportStdio && unpinnedPackage(r.Server) != "" {
 			add("", "low", "unpinned-package", launch, 4)
 		}
 		if r.Server.Transport != TransportStdio && strings.HasPrefix(strings.ToLower(r.Server.URL), "http://") &&
@@ -152,4 +151,37 @@ func (r AuditReport) HasSeverityAtLeast(level string) bool {
 		}
 	}
 	return false
+}
+
+// unpinnedPackage returns the package name when a stdio server is launched
+// through a fetch-and-run tool (npx/uvx/bunx/pipx) without a version pin —
+// the server can change under you on any restart. Scoped names
+// (@scope/pkg) need a second @ for the version; uvx pins with ==.
+func unpinnedPackage(s Server) string {
+	cmd := s.Command
+	if i := strings.LastIndexAny(cmd, "/\\"); i >= 0 {
+		cmd = cmd[i+1:]
+	}
+	switch strings.ToLower(cmd) {
+	case "npx", "uvx", "bunx", "pipx":
+	default:
+		return ""
+	}
+	for _, a := range s.Args {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		pkg := a
+		if strings.Contains(pkg, "==") {
+			return "" // uvx/pipx pin
+		}
+		// version pin: name@1.2.3 or @scope/name@1.2.3 (but not @latest)
+		if i := strings.LastIndex(pkg, "@"); i > 0 {
+			if v := pkg[i+1:]; v != "" && v != "latest" {
+				return ""
+			}
+		}
+		return pkg
+	}
+	return ""
 }

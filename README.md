@@ -9,7 +9,7 @@ One static binary. Zero dependencies. No account, no cloud, no telemetry.
 [![Go](https://img.shields.io/badge/go-1.23%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![deps](https://img.shields.io/badge/dependencies-0-brightgreen)](#design)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![tests](https://img.shields.io/badge/tests-47%20passing-brightgreen)](#verification)
+[![tests](https://img.shields.io/badge/tests-63%20passing-brightgreen)](#verification)
 
 ![mcpscope demo](docs/assets/demo.gif)
 
@@ -187,6 +187,8 @@ Any addition, removal or silent description edit is flagged. In CI:
 | `mcpscope restore` | restore a backup (hash-verified, keeps `.mcpscope-bak`) |
 | `mcpscope health` | probe on an interval, print only break/recover transitions |
 | `mcpscope lint` | static config check: duplicates, dead commands, cleartext http |
+| `mcpscope bench` | latency benchmark: cold-start + handshake/ping/tools-list percentiles |
+| `mcpscope merge` | fold every client's servers into one `mcpServers` document |
 | `mcpscope demo` | everything above with built-in fake servers — zero setup |
 
 Error classification is the useful bit: `launch_failed`, `handshake_failed`,
@@ -255,6 +257,39 @@ responses (the agent always hears about the block), and the Codex TOML
 parser is a real one — multiline strings, dotted keys, inline tables,
 quoted server names and nested arrays all parse.
 
+## 2.3: bench, SARIF, signed baselines, config merge
+
+```bash
+mcpscope bench --rounds 10              # cold-start cost per server (restart each round)
+mcpscope bench --warm --name github     # steady-state ping/tools-list on one connection
+mcpscope audit --sarif audit.sarif      # GitHub code-scanning format (also doctor/lint --sarif)
+mcpscope baseline --sign                # HMAC-sign the accepted tool surface
+mcpscope doctor --verify-baseline       # exit 6 if the baseline file was edited after signing
+mcpscope merge --out .mcp.json          # one document from every client (0600, contains env values)
+mcpscope merge --redact                 # same, secrets masked — safe to share
+```
+
+`bench` only speaks initialize/ping/tools-list — it never calls a tool, so it
+is safe against production servers. Cold mode restarts the server every round
+(the session-start cost your agent actually pays); `--warm` measures round
+trips on one connection. `merge` dedupes identical definitions across
+clients and reports name conflicts instead of silently picking one
+(`--priority cursor,vscode` chooses the winner).
+
+Hardening in 2.3: secret-looking launch args (`--api-key=…`, `--token …`)
+and URL credentials (`?api_key=…`, userinfo passwords) are now redacted in
+`scan`/`doctor --json`, terminal output, baselines and audit evidence — env
+and headers already were. A present-but-broken server is no longer reported
+as drifted-away; disabled servers no longer count as broken in `health`;
+JSON-RPC batch responses from stdio servers are dispatched instead of
+hanging the call; blocked notifications no longer get a reply frame
+(stdio + HTTP proxy); CSV export neutralizes spreadsheet formula injection;
+`restore` refuses manifest paths outside home/working directory (`--force`
+overrides); unpinned scoped packages (`npx -y @scope/pkg`) are flagged;
+unparseable client configs are reported by `scan`/`lint` instead of being
+silently dropped; the HTTP client's fixed 30s timeout no longer overrides
+`doctor --timeout`.
+
 ## Policy file
 
 Commit it next to your client config:
@@ -291,7 +326,7 @@ JSON-RPC frames — the server keeps working for everything you allowed.
     mcpscope doctor --fail-on-drift
 ```
 
-Exit codes: `0` healthy, `1` something is broken, `2` usage error, `3` drift.
+Exit codes: `0` healthy, `1` something is broken, `2` usage error, `3` drift, `4` audit `--fail-on` tripped, `5` policy simulate would block, `6` baseline signature invalid.
 
 ---
 
@@ -331,6 +366,11 @@ internal/mcpscope/
   httpproxy.go              streamable-HTTP intercepting proxy
   export.go                 CSV/JSON audit-log export with filters
   backup.go                 config backup/restore with hash manifest
+  bench.go                  cold/warm latency benchmark
+  sarif.go                  SARIF 2.1.0 for GitHub code scanning
+  sign.go                   HMAC-signed baselines
+  merge.go                  fold all client configs into one document
+  redact.go                 secret masking for args/URLs/env/headers
 ```
 
 ---
@@ -344,7 +384,7 @@ $ go test ./... -race
 ok  github.com/HLY-0601/mcpscope/internal/mcpscope  4.2s
 ```
 
-47 tests, including:
+63 tests, including:
 
 - a real child process is spawned and handshaked (`TestProbeRealChildProcess`)
 - a server that prints non-JSON gets classified as `protocol_error`, not
@@ -356,6 +396,10 @@ ok  github.com/HLY-0601/mcpscope/internal/mcpscope  4.2s
 - a denied tool inside a JSON-RPC batch never reaches the server
 - `scan --json` redacts env/header secrets; JSONC and Codex TOML configs parse
 - backup → corrupt → restore round-trips, and a tampered backup is refused
+- secret-looking args/URLs are redacted in JSON and terminal output
+- a signed baseline detects a hand-edited tool surface; bench runs cold and
+  warm against a real child process; SARIF output validates structurally;
+  merge dedupes identical servers and reports conflicts
 
 The GIF at the top of this README is generated from real command output by
 `docs/assets/make-demo-gif.py`.

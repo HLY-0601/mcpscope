@@ -179,28 +179,50 @@ func (c *stdioConn) readLoop() {
 		if err != nil {
 			return
 		}
-		frame = bytes.TrimSpace(frame)
-		if len(frame) == 0 {
-			continue
+		c.dispatchFrame(frame)
+	}
+}
+
+// dispatchFrame routes one inbound frame (single message or JSON-RPC batch
+// array — older servers batch their replies, and dropping the array would
+// hang every call in it until timeout).
+func (c *stdioConn) dispatchFrame(frame []byte) {
+	frame = bytes.TrimSpace(frame)
+	if len(frame) == 0 {
+		return
+	}
+	if frame[0] == '[' {
+		var batch []rpcMessage
+		if err := json.Unmarshal(frame, &batch); err != nil {
+			c.noise.Add(1)
+			return
 		}
-		var msg rpcMessage
-		if err := json.Unmarshal(frame, &msg); err != nil {
-			c.noise.Add(1) // server wrote human noise on stdout
-			continue
+		for _, msg := range batch {
+			c.dispatchMessage(msg)
 		}
-		if !msg.isResponse() || len(msg.ID) == 0 {
-			continue // notification or request from server: not needed here
-		}
-		key := idKey(msg.ID)
-		c.pendingMu.Lock()
-		ch, ok := c.pending[key]
-		if ok {
-			delete(c.pending, key)
-		}
-		c.pendingMu.Unlock()
-		if ok {
-			ch <- msg
-		}
+		return
+	}
+	var msg rpcMessage
+	if err := json.Unmarshal(frame, &msg); err != nil {
+		c.noise.Add(1) // server wrote human noise on stdout
+		return
+	}
+	c.dispatchMessage(msg)
+}
+
+func (c *stdioConn) dispatchMessage(msg rpcMessage) {
+	if !msg.isResponse() || len(msg.ID) == 0 {
+		return // notification or request from server: not needed here
+	}
+	key := idKey(msg.ID)
+	c.pendingMu.Lock()
+	ch, ok := c.pending[key]
+	if ok {
+		delete(c.pending, key)
+	}
+	c.pendingMu.Unlock()
+	if ok {
+		ch <- msg
 	}
 }
 
@@ -403,7 +425,7 @@ func StartHTTP(ctx context.Context, s Server) (*httpConn, error) {
 	return &httpConn{
 		url:     s.URL,
 		headers: s.Headers,
-		client:  &http.Client{Timeout: 30 * time.Second},
+		client:  &http.Client{}, // no fixed timeout: the caller context governs (doctor --timeout)
 	}, nil
 }
 
